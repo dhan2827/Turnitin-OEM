@@ -312,6 +312,13 @@ def detect_similarity(request):
         }, status=400)
 
     title = str(title).strip()
+    refresh_value = str(request.data.get("refresh_sources", "false")).strip().casefold()
+    if refresh_value not in {"true", "false", "1", "0"}:
+        return Response({
+            "status": "error",
+            "message": "refresh_sources harus berupa true atau false.",
+        }, status=400)
+    refresh_sources = refresh_value in {"true", "1"}
 
     # --------------------------------------
     # C. VALIDASI FILE
@@ -481,6 +488,9 @@ def detect_similarity(request):
             text,
             title,
             progress_callback=update_analysis_progress,
+            document_hash=document.sha256,
+            snapshot_scope=request.user.pk,
+            refresh_sources=refresh_sources,
         )
 
     except Exception as e:
@@ -726,6 +736,7 @@ def detect_similarity(request):
             # bukti perbandingan.
             chunks=document_results,
             provider_stats=provider_stats,
+            source_search=analysis.get("source_search"),
 
         )
 
@@ -820,6 +831,7 @@ def detect_similarity(request):
         "raw_similarity_index": analysis.get("raw_similarity_index", similarity_index),
         "citation_stats": analysis.get("citation_stats", {}),
         "provider_stats": provider_stats,
+        "source_search": analysis.get("source_search", {}),
 
         "diagnostic_code": analysis.get("diagnostic_code", ""),
 

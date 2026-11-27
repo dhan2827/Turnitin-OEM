@@ -198,24 +198,23 @@ def analyze_antikopas(
     document_text,
     document_title=None,
     progress_callback=None,
+    *,
+    document_hash=None,
+    snapshot_scope=None,
+    refresh_sources=False,
 ):
     # ----------------------------------------------
     # 1. JALANKAN AI
     # ----------------------------------------------
 
-    # Pertahankan kompatibilitas pemanggilan lama.
-    # Callback hanya diteruskan jika pemanggil memang menyediakannya.
-    if callable(progress_callback):
-        document_results = analyze_with_openalex(
-            document_text,
-            document_title,
-            progress_callback=progress_callback,
-        )
-    else:
-        document_results = analyze_with_openalex(
-            document_text,
-            document_title,
-        )
+    document_results = analyze_with_openalex(
+        document_text,
+        document_title,
+        progress_callback=progress_callback,
+        document_hash=document_hash,
+        snapshot_scope=snapshot_scope,
+        refresh_sources=refresh_sources,
+    )
 
     _report_analysis_progress(
         progress_callback,
@@ -315,6 +314,11 @@ def analyze_antikopas(
         diagnostic_parts.append(
             original_diagnostic
         )
+    search_metadata = getattr(document_results, "search_metadata", {})
+    if search_metadata.get("partial"):
+        diagnostic_parts.append(
+            "Pencarian sumber akademik parsial karena sebagian permintaan ke penyedia gagal."
+        )
 
     if excluded_segments or excluded_matches:
         diagnostic_parts.append(
@@ -409,6 +413,7 @@ def analyze_antikopas(
         ],
         "citation_stats": citation_stats,
         "provider_stats": getattr(document_results, "provider_stats", {}),
+        "source_search": search_metadata,
         "raw_total_chunks": raw_index[
             "total_chunks"
         ],

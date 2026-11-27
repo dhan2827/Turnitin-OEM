@@ -1,18 +1,15 @@
 """Semantic Scholar Graph API search with bounded, process-local throttling."""
 
-import hashlib
 import logging
 import os
 import re
 import time
-from datetime import timezone
-from email.utils import parsedate_to_datetime
 from threading import Lock
 from urllib.parse import quote
 
 import requests
-from django.core.cache import cache
 
+from .academic_search_cache import cached_search, retry_delay
 from .openalex import clean_search_query
 
 
@@ -21,7 +18,6 @@ logger = logging.getLogger("detector.academic_search")
 SEARCH_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
 FIELDS = "paperId,title,abstract,year,externalIds,isOpenAccess,openAccessPdf"
 TIMEOUT = (3.05, 8)
-CACHE_TTL = 15 * 60
 MAX_ATTEMPTS = 3
 REQUEST_INTERVAL = 1.0
 MAX_WAIT = 5.0
@@ -67,19 +63,25 @@ def _defer_requests(delay):
         _next_request = max(_next_request, time.monotonic() + delay)
 
 
-def _retry_delay(retry_after, attempt):
-    if retry_after:
-        try:
-            return max(0, int(retry_after))
-        except ValueError:
-            try:
-                date = parsedate_to_datetime(retry_after)
-                if date.tzinfo is None:
-                    date = date.replace(tzinfo=timezone.utc)
-                return max(0, date.timestamp() - time.time())
-            except (ValueError, OverflowError, TypeError):
-                pass
-    return 2 ** attempt
+def _search_page(payload):
+    if isinstance(payload, dict) and not {"error", "message"}.intersection(payload):
+        data = payload.get("data")
+        if isinstance(data, list) and (
+            not data or any(isinstance(item, dict) and item.get("paperId") for item in data)
+        ):
+            return data
+        # The relevance endpoint can omit data entirely for an empty first page.
+        if (
+            "data" not in payload
+            and type(payload.get("total")) is int
+            and payload["total"] == 0
+            and type(payload.get("offset", 0)) is int
+            and payload.get("offset", 0) == 0
+            and payload.get("next") is None
+        ):
+            return []
+    logger.warning("[Semantic Scholar] response_invalid reason=payload_shape")
+    raise SemanticScholarError("Respons Semantic Scholar tidak valid.")
 
 
 def _search(query, limit, api_key):
@@ -96,9 +98,9 @@ def _search(query, limit, api_key):
             )
         except requests.RequestException as error:
             retry = isinstance(error, (requests.Timeout, requests.ConnectionError)) and attempt + 1 < MAX_ATTEMPTS
-            backoff = 2 ** attempt if retry else 0
+            backoff = retry_delay(None, attempt) if retry else 0
             logger.warning(
-                "[Semantic Scholar] attempt=%d/%d exception=%s duration_ms=%.0f retry=%s backoff_s=%d",
+                "[Semantic Scholar] attempt=%d/%d exception=%s duration_ms=%.0f retry=%s backoff_s=%.2f",
                 attempt + 1, MAX_ATTEMPTS, type(error).__name__,
                 (time.monotonic() - started) * 1000, retry, backoff,
             )
@@ -119,16 +121,13 @@ def _search(query, limit, api_key):
             except ValueError as error:
                 logger.warning("[Semantic Scholar] response_invalid exception=%s", type(error).__name__)
                 raise SemanticScholarError("Respons Semantic Scholar tidak valid.") from None
-            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-                logger.warning("[Semantic Scholar] response_invalid reason=payload_shape")
-                raise SemanticScholarError("Respons Semantic Scholar tidak valid.")
-            return payload["data"]
+            return _search_page(payload)
 
         if status not in RETRYABLE_STATUS:
             raise SemanticScholarError(f"Semantic Scholar mengembalikan HTTP {status}.")
 
         retry_after = response.headers.get("Retry-After")
-        delay = _retry_delay(retry_after, attempt)
+        delay = retry_delay(retry_after, attempt)
         shared_cooldown = status == 429 or bool(retry_after)
         if shared_cooldown:
             _defer_requests(delay)
@@ -179,20 +178,16 @@ def _source_record(paper):
     }
 
 
-def search_semantic_scholar(query, *, per_page, api_key):
+def search_semantic_scholar(query, *, per_page, api_key, refresh=False):
     query = clean_search_query(query)[:500].strip()
     if len(query) < 5:
         return []
     limit = max(1, min(per_page, 100))
-    digest = hashlib.sha256(query.casefold().encode()).hexdigest()
-    key = f"semantic-scholar:v1:{limit}:{digest}"
-    cached = cache.get(key)
-    if cached is not None:
-        logger.info("[Semantic Scholar] cache=hit candidates=%d", len(cached))
-        return cached
 
-    logger.info("[Semantic Scholar] cache=miss")
-    papers = _search(query, limit, api_key)
-    results = [record for paper in papers if (record := _source_record(paper)) is not None]
-    cache.set(key, results, CACHE_TTL)
-    return results
+    def load():
+        papers = _search(query, limit, api_key)
+        return [record for paper in papers if (record := _source_record(paper)) is not None]
+
+    return cached_search(
+        "Semantic Scholar", query, (SEARCH_URL, FIELDS, limit, bool(api_key)), load, refresh=refresh,
+    )

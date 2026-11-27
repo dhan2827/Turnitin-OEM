@@ -124,6 +124,17 @@ HISTORY_CLEANUP_INTERVAL_SECONDS = positive_number_setting(
     "HISTORY_CLEANUP_INTERVAL_SECONDS", 60
 )
 
+def cache_ttl_setting(name, default):
+    value = int(os.getenv(name, default))
+    if value < 0:
+        raise ValueError(f"{name} harus berupa bilangan bulat nonnegatif.")
+    return value
+
+
+ACADEMIC_SEARCH_CACHE_TTL_SECONDS = cache_ttl_setting("ACADEMIC_SEARCH_CACHE_TTL_SECONDS", 900)
+ACADEMIC_SEARCH_EMPTY_TTL_SECONDS = cache_ttl_setting("ACADEMIC_SEARCH_EMPTY_TTL_SECONDS", 60)
+ACADEMIC_CANDIDATE_SNAPSHOT_TTL_SECONDS = cache_ttl_setting("ACADEMIC_CANDIDATE_SNAPSHOT_TTL_SECONDS", 900)
+
 ROOT_URLCONF = 'config.urls'
 
 TEMPLATES = [

@@ -15,7 +15,7 @@ from pypdf import PdfReader
 from rest_framework.test import APIClient
 
 from .models import AnalysisJob, SourceJournal
-from .services import full_pipeline, openalex, semantic_scholar
+from .services import academic_search_cache, full_pipeline, openalex, semantic_scholar
 
 
 DOCUMENT_TEXT = (
@@ -89,7 +89,7 @@ class SemanticScholarClientTests(SimpleTestCase):
                 "is_oa": True, "pdf_url": "https://example.org/paper.pdf",
             })
             source["text"] = "mutated"
-            self.assertEqual(self.search("  dokumen  akademik  ")[0]["text"], DOCUMENT_TEXT)
+            self.assertEqual(self.search("  Dokumen  akademik  ")[0]["text"], DOCUMENT_TEXT)
 
         get.assert_called_once_with(
             semantic_scholar.SEARCH_URL,
@@ -122,11 +122,14 @@ class SemanticScholarClientTests(SimpleTestCase):
             semantic_scholar.time, "monotonic", side_effect=lambda: clock[0],
         ), patch.object(semantic_scholar.time, "sleep", side_effect=sleep), patch.object(
             semantic_scholar.requests, "get", side_effect=get,
-        ), self.assertLogs("detector.academic_search", level="INFO") as logs:
+        ), patch.object(academic_search_cache, "uniform", return_value=0.2), self.assertLogs(
+            "detector.academic_search", level="INFO",
+        ) as logs:
             self.assertEqual(self.search("cuplikan rahasia"), [])
             self.assertEqual(self.search("cuplikan rahasia"), [])
 
-        self.assertEqual(request_times, [10.0, 11.0, 13.0])
+        for observed, expected in zip(request_times, [10.0, 11.2, 13.4], strict=True):
+            self.assertAlmostEqual(observed, expected)
         output = "\n".join(logs.output)
         for diagnostic in ("exception=Timeout", "retry=True", "http_status=429",
                            "http_status=200", "duration_ms=", "cache=hit", "cache=miss"):
@@ -153,7 +156,7 @@ class SemanticScholarClientTests(SimpleTestCase):
                 self.search("Permintaan akademik berbeda")
             self.assertEqual(self.search("Pencarian tersimpan"), cached_results)
             self.assertEqual(get.call_count, 2)
-            clock.return_value = 71
+            clock.return_value = 72
             self.assertEqual(self.search("Permintaan akademik berbeda"), cached_results)
         self.assertEqual(get.call_count, 3)
 
@@ -167,6 +170,40 @@ class SemanticScholarClientTests(SimpleTestCase):
             with self.assertRaisesMessage(semantic_scholar.SemanticScholarError, "HTTP 401"):
                 self.search()
             self.assertEqual(len(self.search()), 1)
+        self.assertEqual(get.call_count, 3)
+
+    @override_settings(ACADEMIC_SEARCH_EMPTY_TTL_SECONDS=23)
+    def test_recorded_empty_response_with_omitted_data_is_negatively_cached(self):
+        with patch.object(semantic_scholar, "_wait_for_request_slot"), patch.object(
+            semantic_scholar.requests, "get", side_effect=[
+                reply(payload={"total": 1, "offset": 0}),
+                reply(payload={"total": 0, "offset": 0, "error": "unexpected"}),
+                reply(payload={"total": 0, "offset": 0}),
+            ],
+        ) as get, patch.object(cache, "set", wraps=cache.set) as write:
+            for _ in range(2):
+                with self.assertRaisesMessage(semantic_scholar.SemanticScholarError, "tidak valid"):
+                    self.search()
+            write.assert_not_called()
+            self.assertEqual(self.search(), [])
+            self.assertEqual(self.search(), [])
+            self.assertEqual(write.call_args.args[1:], ([], 23))
+        self.assertEqual(get.call_count, 3)
+
+    @override_settings(ACADEMIC_SEARCH_EMPTY_TTL_SECONDS=23)
+    def test_openalex_metadata_uses_same_empty_cache_policy_and_refresh_bypasses_it(self):
+        with patch.object(openalex.requests, "get", side_effect=[
+            reply(payload={"unexpected": "invalid"}),
+            reply(payload={"results": []}),
+            reply(payload={"results": []}),
+        ]) as get, patch.object(cache, "set", wraps=cache.set) as write:
+            with self.assertRaises(RuntimeError):
+                openalex.search_literature("Cache OpenAlex", metadata_only=True)
+            write.assert_not_called()
+            self.assertEqual(openalex.search_literature("Cache OpenAlex", metadata_only=True), [])
+            self.assertEqual(openalex.search_literature("Cache OpenAlex", metadata_only=True), [])
+            self.assertEqual(write.call_args.args[1:], ([], 23))
+            self.assertEqual(openalex.search_literature("Cache OpenAlex", metadata_only=True, refresh=True), [])
         self.assertEqual(get.call_count, 3)
 
 
@@ -244,11 +281,40 @@ class CombinedSourceTests(SimpleTestCase):
         ):
             with self.subTest(config=config), patch.dict(os.environ, config), patch.object(
                 full_pipeline, "search_literature", return_value=[],
-            ), patch.object(full_pipeline, "search_semantic_scholar") as search, self.assertRaisesMessage(
-                RuntimeError, "OpenAlex tidak mengembalikan hasil",
-            ):
-                full_pipeline.collect_sources("Dokumen lampiran", [], "")
+            ), patch.object(full_pipeline, "search_semantic_scholar") as search:
+                sources, stats = full_pipeline.collect_sources("Dokumen lampiran", [], "")
+                self.assertEqual(sources, [])
+                self.assertFalse(stats["search_partial"])
             search.assert_not_called()
+
+    @override_settings(ACADEMIC_CANDIDATE_SNAPSHOT_TTL_SECONDS=47)
+    def test_snapshot_identity_covers_document_scope_pipeline_and_provider_parameters(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        args = ("Judul dokumen pribadi", ["cuplikan rahasia dokumen"], "")
+        identity = {"document_hash": "hash-dokumen-uji", "snapshot_scope": 1}
+        source = {"title": "Sumber publik", "doi": "10.1234/public", "text": DOCUMENT_TEXT}
+        with patch.object(full_pipeline, "search_literature", return_value=[source]), patch.object(
+            full_pipeline, "search_semantic_scholar", return_value=[],
+        ), patch.object(cache, "set", wraps=cache.set) as write:
+            self.assertEqual(full_pipeline.collect_sources(*args, **identity)[1]["snapshot_status"], "miss")
+            key, content, ttl = write.call_args.args
+            self.assertEqual(ttl, 47)
+            for value in (*args[:1], args[1][0], identity["document_hash"], "mock-key"):
+                self.assertNotIn(value, key + repr(content))
+            self.assertEqual(full_pipeline.collect_sources(*args, **identity)[1]["snapshot_status"], "hit")
+            for field, value in (("document_hash", "different-hash"), ("snapshot_scope", 2)):
+                self.assertEqual(full_pipeline.collect_sources(*args, **{**identity, field: value})[1]["snapshot_status"], "miss")
+            for setting, value in (("CANDIDATE_PIPELINE_VERSION", "test-v2"), ("SOURCES_PER_PROVIDER", 12)):
+                with patch.object(full_pipeline, setting, value):
+                    self.assertEqual(full_pipeline.collect_sources(*args, **identity)[1]["snapshot_status"], "miss")
+            with patch.dict(os.environ, {"SEMANTIC_SCHOLAR_ENABLED": "False"}):
+                self.assertEqual(full_pipeline.collect_sources(*args, **identity)[1]["snapshot_status"], "miss")
+            self.assertEqual(
+                full_pipeline.collect_sources(args[0], ["query berbeda"], "", **identity)[1]["snapshot_status"], "miss",
+            )
+            with patch.object(academic_search_cache.time, "time", return_value=academic_search_cache.time.time() + 48):
+                self.assertEqual(full_pipeline.collect_sources(*args, **identity)[1]["snapshot_status"], "miss")
 
 
 @patch.dict(os.environ, TEST_CONFIGURATION)
@@ -312,16 +378,18 @@ class SemanticScholarDetectionTests(TestCase):
         ):
             snapshots = []
             query_batches = []
-            for scan in range(4):
+            search_metadata = []
+            for scan in range(5):
                 queries.clear()
                 if scan == 2:
                     works.reverse()
-                    cache.clear()
                 if scan == 3:
                     semantic_payload = {"unexpected": "invalid provider response"}
-                    cache.clear()
                 upload = SimpleUploadedFile("test.docx", buffer.getvalue())
-                response = client.post("/api/detect/", {"title": "Dokumen lampiran", "file": upload}, format="multipart")
+                body = {"title": "Dokumen lampiran", "file": upload}
+                if scan in {2, 3}:
+                    body["refresh_sources"] = "true"
+                response = client.post("/api/detect/", body, format="multipart")
                 self.assertEqual(response.status_code, 200, response.json())
                 result = response.json()
                 pdf = PdfReader(Path(directory) / "reports" / result["report_filename"])
@@ -333,11 +401,15 @@ class SemanticScholarDetectionTests(TestCase):
                     )
                 }, report_text))
                 query_batches.append(queries.copy())
+                search_metadata.append(result["source_search"])
 
         self.assertEqual(snapshots[0], snapshots[1])
         self.assertEqual(snapshots[0], snapshots[2])
+        self.assertEqual(snapshots[0], snapshots[4])
+        self.assertEqual([item["snapshot_status"] for item in search_metadata], ["miss", "hit", "refresh", "partial", "hit"])
         self.assertEqual(query_batches[0], query_batches[2])
-        self.assertEqual(query_batches[1], [entry for entry in query_batches[0] if entry[0] == "openalex"])
+        self.assertEqual(query_batches[1], [])
+        self.assertEqual(query_batches[4], [])
         self.assertEqual(
             [call.args[0] for call in download.call_args_list],
             ["https://example.org/a.pdf", "https://example.org/c.pdf"],
@@ -355,6 +427,10 @@ class SemanticScholarDetectionTests(TestCase):
         self.assertEqual(degraded["provider_stats"]["semantic_scholar"]["reported_sources"], 0)
         self.assertEqual(degraded["provider_stats"]["openalex"]["fulltext_used"], 2)
         self.assertEqual(degraded["matched_sources"][0]["doi"], "https://doi.org/10.1234/c")
+        self.assertIn("Pencarian sumber parsial", snapshots[3][1])
+        self.assertTrue(search_metadata[3]["partial"])
+        self.assertEqual(search_metadata[0]["ranked_out"], 1)
+        self.assertTrue(search_metadata[3]["fulltext_limit_reached"])
 
     def test_detects_and_reports_semantic_scholar_match_when_openalex_fails(self):
         user = User.objects.create_user(username="scholar-tester")

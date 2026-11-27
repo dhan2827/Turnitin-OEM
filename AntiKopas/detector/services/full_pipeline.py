@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import math
 import re
@@ -11,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from django.conf import settings
+from django.core.cache import cache
 from requests import RequestException
 
 from sentence_transformers import (
@@ -18,15 +21,21 @@ from sentence_transformers import (
     util,
 )
 
+from .academic_search_cache import cache_candidate_snapshot, search_cache_key
 from .cloudflare_embeddings import CloudflareBGEEmbedding
 
 from .document_analyzer import chunk_text
 from .openalex import (
+    OPENALEX_API_KEY,
+    OPENALEX_URL,
+    clean_search_query,
     search_literature,
     get_open_access_pdf_urls,
     upgrade_source_to_fulltext,
 )
 from .semantic_scholar import (
+    FIELDS as SEMANTIC_SCHOLAR_FIELDS,
+    SEARCH_URL as SEMANTIC_SCHOLAR_URL,
     SemanticScholarError,
     configured_api_key,
     search_semantic_scholar,
@@ -47,6 +56,8 @@ CROSS_ENCODER_MODEL = (
     / "antikopas-cross-encoder"
 )
 
+# Bump when query generation, candidate normalization or deduplication changes.
+CANDIDATE_PIPELINE_VERSION = "academic-v2-candidates-v1"
 SOURCES_PER_PROVIDER = 25
 MAX_CANDIDATES = 50
 MAX_FULLTEXT_PDF_ATTEMPTS = 2
@@ -825,6 +836,10 @@ def collect_sources(
     chunks,
     document_doi,
     progress_callback=None,
+    *,
+    document_hash=None,
+    snapshot_scope=None,
+    refresh_sources=False,
 ):
     sources = []
 
@@ -846,10 +861,30 @@ def collect_sources(
     openalex_available = True
     search_succeeded = False
 
-    queries = create_search_queries(
-        document_title,
-        chunks,
-    )
+    queries = [
+        query for query in create_search_queries(document_title, chunks)
+        if len(clean_search_query(query)) >= 5
+    ]
+    snapshot_key = None
+    snapshot_status = "disabled"
+    if document_hash and settings.ACADEMIC_CANDIDATE_SNAPSHOT_TTL_SECONDS:
+        snapshot_key = search_cache_key(
+            "candidates", CANDIDATE_PIPELINE_VERSION, snapshot_scope, document_hash,
+            document_title, document_doi, queries,
+            (OPENALEX_URL, bool(OPENALEX_API_KEY)),
+            (SEMANTIC_SCHOLAR_URL, SEMANTIC_SCHOLAR_FIELDS, bool(semantic_scholar_key)),
+            (SOURCES_PER_PROVIDER, REQUIRE_DOI, MAX_CANDIDATES, MAX_FULLTEXT_PDF_ATTEMPTS),
+        )
+        cached = None if refresh_sources else cache.get(snapshot_key)
+        if cached is not None:
+            sources, cached_stats = cached
+            cached_stats["snapshot_status"] = "hit"
+            logger.info("[Sumber akademik] snapshot=hit candidates=%d", len(sources))
+            report_pipeline_progress(
+                progress_callback, 27, "Mencari sumber akademik", "Snapshot kandidat digunakan.",
+            )
+            return sources, cached_stats
+        snapshot_status = "refresh" if refresh_sources else "miss"
 
     total_queries = len(queries)
     report_pipeline_progress(
@@ -867,14 +902,11 @@ def collect_sources(
                     query,
                     per_page=SOURCES_PER_PROVIDER,
                     metadata_only=True,
+                    refresh=refresh_sources,
                 ) or [])
                 search_succeeded = True
-            except (RuntimeError, RequestException) as exc:
+            except (RuntimeError, RequestException):
                 provider_stats["openalex"]["query_failures"] += 1
-                if not semantic_scholar_key:
-                    if isinstance(exc, RequestException):
-                        raise RuntimeError("Pencarian OpenAlex gagal: koneksi bermasalah.") from None
-                    raise
                 openalex_available = False
                 logger.warning("OpenAlex tidak tersedia untuk pencarian ini.")
 
@@ -885,6 +917,7 @@ def collect_sources(
                     query,
                     per_page=SOURCES_PER_PROVIDER,
                     api_key=semantic_scholar_key,
+                    refresh=refresh_sources,
                 ))
                 search_succeeded = True
             except SemanticScholarError as error:
@@ -1016,18 +1049,20 @@ def collect_sources(
         },
     )
 
-    if semantic_scholar_key and not search_succeeded:
-        raise RuntimeError(
-            "Pencarian sumber akademik gagal: OpenAlex dan Semantic Scholar tidak tersedia."
-        )
+    if queries and not search_succeeded:
+        raise RuntimeError("Pencarian sumber akademik gagal: penyedia yang aktif tidak tersedia.")
 
-    if not semantic_scholar_key and stats["fetched"] == 0:
-        raise RuntimeError(
-            "OpenAlex tidak mengembalikan hasil. "
-            "Cek koneksi atau API."
-        )
-
-    return sources, {**stats, "providers": provider_stats}
+    partial = any(counts["query_failures"] for counts in provider_stats.values())
+    result_stats = {
+        **stats, "providers": provider_stats, "search_partial": partial, "snapshot_status": snapshot_status,
+    }
+    if snapshot_key:
+        if partial:
+            result_stats["snapshot_status"] = "partial"
+        else:
+            cache_candidate_snapshot(snapshot_key, sources, result_stats)
+    logger.info("[Sumber akademik] snapshot=%s partial=%s", result_stats["snapshot_status"], partial)
+    return sources, result_stats
 
 
 # ==================================================
@@ -1040,12 +1075,13 @@ class PipelineResults(list):
     diagnostic_code = ""
     diagnostic_message = ""
 
-    def __init__(self, chunks=(), *, provider_stats=None):
+    def __init__(self, chunks=(), *, provider_stats=None, search_metadata=None):
         super().__init__(chunks)
         self.provider_stats = provider_stats if provider_stats is not None else {}
+        self.search_metadata = search_metadata if search_metadata is not None else {}
 
 
-def empty_results(chunks, diagnostic_code="", diagnostic_message="", *, provider_stats=None):
+def empty_results(chunks, diagnostic_code="", diagnostic_message="", *, provider_stats=None, search_metadata=None):
     results = PipelineResults([
         {
             "chunk_index": index,
@@ -1056,7 +1092,7 @@ def empty_results(chunks, diagnostic_code="", diagnostic_message="", *, provider
             chunks,
             start=1,
         )
-    ], provider_stats=provider_stats)
+    ], provider_stats=provider_stats, search_metadata=search_metadata)
     results.diagnostic_code = diagnostic_code
     results.diagnostic_message = diagnostic_message
     return results
@@ -1138,6 +1174,10 @@ def analyze_with_openalex(
     document_text,
     document_title=None,
     progress_callback=None,
+    *,
+    document_hash=None,
+    snapshot_scope=None,
+    refresh_sources=False,
 ):
     pipeline_started = time.perf_counter()
 
@@ -1258,8 +1298,21 @@ def analyze_with_openalex(
         original_chunks,
         extract_document_doi(clean_text),
         progress_callback=progress_callback,
+        document_hash=document_hash or hashlib.sha256(str(document_text).encode()).hexdigest(),
+        snapshot_scope=snapshot_scope,
+        refresh_sources=refresh_sources,
     )
     provider_stats = source_stats["providers"]
+    search_metadata = {
+        "partial": source_stats["search_partial"],
+        "snapshot_status": source_stats["snapshot_status"],
+        "ranking_limit": MAX_CANDIDATES,
+        "ranked_out": 0,
+        "fulltext_attempt_limit": MAX_FULLTEXT_PDF_ATTEMPTS,
+        "fulltext_limit_reached": False,
+        "fulltext_candidates_unchecked": 0,
+    }
+    result_options = {"provider_stats": provider_stats, "search_metadata": search_metadata}
 
     log_stage_timing(
         "Academic source search",
@@ -1278,13 +1331,13 @@ def analyze_with_openalex(
                 chunks,
                 "self_match_excluded",
                 "Sumber yang sama dengan dokumen upload sengaja dikecualikan dari perhitungan.",
-                provider_stats=provider_stats,
+                **result_options,
             )
         return empty_results(
             chunks,
             "no_sources",
             "Tidak ada sumber akademik yang lolos seleksi untuk dibandingkan.",
-            provider_stats=provider_stats,
+            **result_options,
         )
 
     # D. POTONG TEKS SUMBER
@@ -1312,7 +1365,7 @@ def analyze_with_openalex(
             "Menyiapkan hasil pemeriksaan",
             "Teks sumber yang dapat dibandingkan tidak tersedia.",
         )
-        return empty_results(chunks, provider_stats=provider_stats)
+        return empty_results(chunks, **result_options)
 
     report_pipeline_progress(
         progress_callback,
@@ -1422,6 +1475,7 @@ def analyze_with_openalex(
         key=lambda index: (-best_source_scores[index], source_keys[index]),
     )[:MAX_CANDIDATES]
 
+    search_metadata["ranked_out"] = len(literature) - len(ordered_indices)
     selected_sources = set(ordered_indices)
     for source_index in ordered_indices:
         provider_stats[literature[source_index]["provider"]]["ranked"] += 1
@@ -1460,6 +1514,7 @@ def analyze_with_openalex(
     ):
 
         if fulltext_attempted >= MAX_FULLTEXT_PDF_ATTEMPTS:
+            search_metadata["fulltext_candidates_unchecked"] = total_ranked_sources - candidate_index + 1
             break
 
         source = literature[source_index]
@@ -1519,6 +1574,12 @@ def analyze_with_openalex(
                 source.get("title"),
             )
 
+    search_metadata["fulltext_limit_reached"] = fulltext_attempted >= MAX_FULLTEXT_PDF_ATTEMPTS
+    logger.info(
+        "[Sumber akademik] ranked_out=%d fulltext_attempted=%d fulltext_limit=%d unchecked=%d",
+        search_metadata["ranked_out"], fulltext_attempted, MAX_FULLTEXT_PDF_ATTEMPTS,
+        search_metadata["fulltext_candidates_unchecked"],
+    )
     print()
     print(
         "[FullText] Total percobaan:",
@@ -1572,7 +1633,7 @@ def analyze_with_openalex(
                 "Menyiapkan hasil pemeriksaan",
                 "Teks lengkap sumber tidak menghasilkan bagian yang dapat dibandingkan.",
             )
-            return empty_results(chunks, provider_stats=provider_stats)
+            return empty_results(chunks, **result_options)
 
         print(
             "[FullText] Total potongan teks:",
@@ -1831,7 +1892,7 @@ def analyze_with_openalex(
             "Menyiapkan hasil pemeriksaan",
             "Tidak ada pasangan teks yang memenuhi kriteria validasi.",
         )
-        return empty_results(chunks, provider_stats=provider_stats)
+        return empty_results(chunks, **result_options)
 
     # H. CROSS ENCODER V2
 
@@ -2268,7 +2329,7 @@ def analyze_with_openalex(
     print("====================================")
     print()
 
-    pipeline_results = PipelineResults(document_results, provider_stats=provider_stats)
+    pipeline_results = PipelineResults(document_results, **result_options)
     if matched_chunks == 0:
         pipeline_results.diagnostic_code = "no_match_found"
         pipeline_results.diagnostic_message = (

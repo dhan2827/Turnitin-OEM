@@ -998,6 +998,7 @@ def generate_report(
     chunks=None,
     *,
     provider_stats=None,
+    source_search=None,
 ):
     """Laporan ringkasan dan bukti; kontrak data dari views.py tetap sama."""
     output_path = Path(output_path)
@@ -1065,6 +1066,11 @@ def generate_report(
             styles["note"],
         ),
     ])
+    if source_search and source_search.get("partial"):
+        elements.append(Paragraph(
+            "Pencarian sumber parsial. Sebagian permintaan ke penyedia gagal.",
+            styles["note"],
+        ))
     if provider_stats:
         elements.append(section_heading("KONTRIBUSI PENYEDIA SUMBER", styles))
         for provider, label in (("openalex", "OpenAlex"), ("semantic_scholar", "Semantic Scholar")):

@@ -36,6 +36,9 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 from dotenv import load_dotenv
+from django.conf import settings
+
+from .academic_search_cache import cached_search, retry_delay
 
 
 # ============================================================
@@ -722,6 +725,8 @@ def search_literature(
     query,
     per_page=10,
     metadata_only=False,
+    *,
+    refresh=False,
 ):
     """
     Mencari jurnal menggunakan OpenAlex.
@@ -745,13 +750,17 @@ def search_literature(
     if len(clean_query) < 5:
         return []
 
-    params = {
-        "search": clean_query,
-        "per_page": max(
-            1,
-            min(int(per_page), 100),
-        ),
-    }
+    limit = max(1, min(int(per_page), 100))
+    if metadata_only and settings.configured:
+        return cached_search(
+            "OpenAlex", clean_query, (OPENALEX_URL, limit, bool(OPENALEX_API_KEY)),
+            lambda: _search_openalex(clean_query, limit, metadata_only), refresh=refresh,
+        )
+    return _search_openalex(clean_query, limit, metadata_only)
+
+
+def _search_openalex(query, limit, metadata_only):
+    params = {"search": query, "per_page": limit}
 
     if OPENALEX_API_KEY:
         params["api_key"] = OPENALEX_API_KEY
@@ -771,29 +780,14 @@ def search_literature(
 
             if response.status_code == 200:
                 data = response.json()
-                
-                # HTTP 200 belum tentu isi responsnya valid.
-                # Jangan perlakukan respons rusak sebagai hasil kosong.
+                raw_works = data.get("results") if isinstance(data, dict) else None
                 if (
-                    not isinstance(data, dict)
-                    or not isinstance(data.get("results"), list)
+                    not isinstance(raw_works, list)
+                    or "error" in data
+                    or (raw_works and not any(isinstance(work, dict) and work.get("id") for work in raw_works))
                 ):
-                    raise RuntimeError(
-                        "Pencarian OpenAlex gagal: "
-                        "format respons jurnal tidak valid. "
-                        "Scan dibatalkan agar hasil tidak parsial."
-                    )
-
-                raw_works = data.get(
-                    "results",
-                    [],
-                )
-
-                if not isinstance(raw_works, list):
-                    logger.error(
-                        "[OpenAlex] Format results tidak valid"
-                    )
-                    return []
+                    search_logger.warning("[OpenAlex] response_invalid reason=payload_shape")
+                    raise RuntimeError("Pencarian OpenAlex gagal: format respons jurnal tidak valid.")
 
                 results = []
                 aligned_works = []
@@ -883,16 +877,16 @@ def search_literature(
                 503,
                 504,
             ):
-                retry = attempt < 2
-                backoff = 2 ** attempt if retry else 0
+                backoff = retry_delay(response.headers.get("Retry-After"), attempt)
+                retry = attempt < 2 and backoff <= 5
                 search_logger.warning(
-                    "[OpenAlex] http_status=%d retry=%s backoff_s=%d",
+                    "[OpenAlex] http_status=%d retry=%s backoff_s=%.2f",
                     response.status_code, retry, backoff,
                 )
 
-                if retry:
-                    time.sleep(backoff)
-
+                if not retry:
+                    break
+                time.sleep(backoff)
                 continue
 
             logger.error(
@@ -911,9 +905,9 @@ def search_literature(
             requests.exceptions.ConnectionError,
         ) as error:
             retry = attempt < 2
-            backoff = 2 ** attempt if retry else 0
+            backoff = retry_delay(None, attempt) if retry else 0
             search_logger.warning(
-                "[OpenAlex] attempt=%d/3 exception=%s duration_ms=%.0f retry=%s backoff_s=%d",
+                "[OpenAlex] attempt=%d/3 exception=%s duration_ms=%.0f retry=%s backoff_s=%.2f",
                 attempt + 1, type(error).__name__, (time.monotonic() - started) * 1000,
                 retry, backoff,
             )
@@ -941,17 +935,6 @@ def search_literature(
             )
             raise
 
-    logger.error(
-        "OpenAlex tidak tersedia setelah "
-        "3 percobaan"
-    )
-
-    raise RuntimeError(
-        "Pencarian OpenAlex gagal setelah 3 percobaan. "
-        "Koneksi atau layanan sumber akademik "
-        "sedang bermasalah. "
-        "Scan dibatalkan agar hasil similarity "
-        "tidak dihitung dari jurnal yang tidak lengkap. "
-        "Silakan coba kembali."
-    )
+    logger.warning("OpenAlex tidak tersedia setelah %d percobaan", attempt + 1)
+    raise RuntimeError("Pencarian OpenAlex gagal: layanan tidak tersedia.")
 
