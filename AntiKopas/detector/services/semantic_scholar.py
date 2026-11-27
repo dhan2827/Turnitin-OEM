@@ -1,6 +1,7 @@
 """Semantic Scholar Graph API search with bounded, process-local throttling."""
 
 import hashlib
+import logging
 import os
 import re
 import time
@@ -14,6 +15,8 @@ from django.core.cache import cache
 
 from .openalex import clean_search_query
 
+
+logger = logging.getLogger("detector.academic_search")
 
 SEARCH_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
 FIELDS = "paperId,title,abstract,year,externalIds,isOpenAccess,openAccessPdf"
@@ -50,6 +53,10 @@ def _wait_for_request_slot():
                 _next_request = now + REQUEST_INTERVAL
                 return
             if _next_request > deadline:
+                logger.warning(
+                    "[Semantic Scholar] request_skipped reason=rate_limit wait_s=%.2f budget_s=%.2f",
+                    delay, MAX_WAIT,
+                )
                 raise SemanticScholarError("Batas laju Semantic Scholar tercapai.")
         time.sleep(delay)
 
@@ -78,6 +85,7 @@ def _retry_delay(retry_after, attempt):
 def _search(query, limit, api_key):
     for attempt in range(MAX_ATTEMPTS):
         _wait_for_request_slot()
+        started = time.monotonic()
         try:
             response = requests.get(
                 SEARCH_URL,
@@ -86,32 +94,52 @@ def _search(query, limit, api_key):
                 timeout=TIMEOUT,
                 allow_redirects=False,
             )
-        except (requests.Timeout, requests.ConnectionError):
-            if attempt + 1 < MAX_ATTEMPTS:
-                time.sleep(2 ** attempt)
+        except requests.RequestException as error:
+            retry = isinstance(error, (requests.Timeout, requests.ConnectionError)) and attempt + 1 < MAX_ATTEMPTS
+            backoff = 2 ** attempt if retry else 0
+            logger.warning(
+                "[Semantic Scholar] attempt=%d/%d exception=%s duration_ms=%.0f retry=%s backoff_s=%d",
+                attempt + 1, MAX_ATTEMPTS, type(error).__name__,
+                (time.monotonic() - started) * 1000, retry, backoff,
+            )
+            if not retry:
+                raise SemanticScholarError("Permintaan Semantic Scholar gagal.") from None
+            time.sleep(backoff)
             continue
-        except requests.RequestException:
-            raise SemanticScholarError("Permintaan Semantic Scholar gagal.") from None
 
-        if response.status_code == 200:
+        status = response.status_code
+        logger.info(
+            "[Semantic Scholar] attempt=%d/%d http_status=%d duration_ms=%.0f",
+            attempt + 1, MAX_ATTEMPTS, status, (time.monotonic() - started) * 1000,
+        )
+
+        if status == 200:
             try:
                 payload = response.json()
-            except ValueError:
+            except ValueError as error:
+                logger.warning("[Semantic Scholar] response_invalid exception=%s", type(error).__name__)
                 raise SemanticScholarError("Respons Semantic Scholar tidak valid.") from None
             if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                logger.warning("[Semantic Scholar] response_invalid reason=payload_shape")
                 raise SemanticScholarError("Respons Semantic Scholar tidak valid.")
             return payload["data"]
 
-        if response.status_code not in RETRYABLE_STATUS:
-            raise SemanticScholarError(f"Semantic Scholar mengembalikan HTTP {response.status_code}.")
+        if status not in RETRYABLE_STATUS:
+            raise SemanticScholarError(f"Semantic Scholar mengembalikan HTTP {status}.")
 
         retry_after = response.headers.get("Retry-After")
         delay = _retry_delay(retry_after, attempt)
-        if response.status_code == 429 or retry_after:
+        shared_cooldown = status == 429 or bool(retry_after)
+        if shared_cooldown:
             _defer_requests(delay)
-        if delay > MAX_WAIT or attempt + 1 == MAX_ATTEMPTS:
+        retry = delay <= MAX_WAIT and attempt + 1 < MAX_ATTEMPTS
+        logger.warning(
+            "[Semantic Scholar] http_status=%d retry=%s backoff_s=%.2f retry_after_present=%s shared_cooldown=%s",
+            status, retry, delay, bool(retry_after), shared_cooldown,
+        )
+        if not retry:
             break
-        if response.status_code != 429 and not retry_after:
+        if not shared_cooldown:
             time.sleep(delay)
 
     raise SemanticScholarError("Semantic Scholar tidak tersedia setelah percobaan pencarian.")
@@ -160,8 +188,10 @@ def search_semantic_scholar(query, *, per_page, api_key):
     key = f"semantic-scholar:v1:{limit}:{digest}"
     cached = cache.get(key)
     if cached is not None:
+        logger.info("[Semantic Scholar] cache=hit candidates=%d", len(cached))
         return cached
 
+    logger.info("[Semantic Scholar] cache=miss")
     papers = _search(query, limit, api_key)
     results = [record for paper in papers if (record := _source_record(paper)) is not None]
     cache.set(key, results, CACHE_TTL)

@@ -32,7 +32,7 @@ from .semantic_scholar import (
     search_semantic_scholar,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("detector.academic_search")
 
 
 # ==================================================
@@ -832,12 +832,11 @@ def collect_sources(
     seen_dois = set()
     seen_ids = set()
 
-    stats = Counter()
+    stats = Counter(before_deduplication=0)
     semantic_scholar_key = configured_api_key()
     openalex_results = []
     semantic_scholar_results = []
     openalex_available = True
-    semantic_scholar_available = bool(semantic_scholar_key)
     search_succeeded = False
 
     queries = create_search_queries(
@@ -870,7 +869,7 @@ def collect_sources(
                 openalex_available = False
                 logger.warning("OpenAlex tidak tersedia untuk pencarian ini.")
 
-        if semantic_scholar_available:
+        if semantic_scholar_key:
             try:
                 semantic_scholar_results.extend(search_semantic_scholar(
                     query,
@@ -878,9 +877,11 @@ def collect_sources(
                     api_key=semantic_scholar_key,
                 ))
                 search_succeeded = True
-            except SemanticScholarError:
-                semantic_scholar_available = False
-                logger.warning("Semantic Scholar tidak tersedia untuk pencarian ini.")
+            except SemanticScholarError as error:
+                logger.warning(
+                    "[Semantic Scholar] query_failed index=%d/%d exception=%s",
+                    query_index, total_queries, type(error).__name__,
+                )
 
         query_fraction = query_index / total_queries
         report_pipeline_progress(
@@ -892,6 +893,8 @@ def collect_sources(
 
     # Keep OpenAlex metadata when the same work appears in both providers.
     results = openalex_results + semantic_scholar_results
+    stats["openalex_fetched"] = len(openalex_results)
+    stats["semantic_scholar_fetched"] = len(semantic_scholar_results)
     stats["fetched"] = len(results)
     for item in results:
         if not isinstance(item, dict):
@@ -947,6 +950,7 @@ def collect_sources(
             stats["self_match"] += 1
             continue
 
+        stats["before_deduplication"] += 1
         if (
             (title_key and title_key in seen_titles)
             or (doi and doi in seen_dois)
@@ -969,9 +973,12 @@ def collect_sources(
 
         sources.append(item)
 
-    print(
-        "[Sumber akademik] Kandidat ditemukan:",
-        stats["fetched"],
+    stats["after_deduplication"] = len(sources)
+    logger.info(
+        "[Sumber akademik] openalex_fetched=%d semantic_scholar_fetched=%d total_fetched=%d "
+        "before_deduplication=%d after_deduplication=%d duplicates=%d",
+        stats["openalex_fetched"], stats["semantic_scholar_fetched"], stats["fetched"],
+        stats["before_deduplication"], stats["after_deduplication"], stats["duplicate"],
     )
 
     print(
@@ -986,11 +993,6 @@ def collect_sources(
                 "duplicate",
             )
         },
-    )
-
-    print(
-        "[Sumber akademik] Lolos seleksi metadata:",
-        len(sources),
     )
 
     if semantic_scholar_key and not search_succeeded:
@@ -1944,7 +1946,6 @@ def analyze_with_openalex(
                 f"AcademicV2={cross_score:.4f}",
                 f"kata_bersama={evidence_audit['shared_word_count']}",
                 f"cakupan_leksikal={evidence_audit['lexical_coverage']}",
-                f"frasa_sama={evidence_audit['shared_phrases']}",
                 f"perlu_review={evidence_audit['review_suggested']}",
                 f"sumber={str(source.get('title') or '')[:65]}",
             )

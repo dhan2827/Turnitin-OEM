@@ -74,6 +74,21 @@ REST_FRAMEWORK = {
     ),
 }
 
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {
+        'academic_search_console': {'class': 'logging.StreamHandler'},
+    },
+    'loggers': {
+        'detector.academic_search': {
+            'handlers': ['academic_search_console'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+    },
+}
+
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'corsheaders.middleware.CorsMiddleware',

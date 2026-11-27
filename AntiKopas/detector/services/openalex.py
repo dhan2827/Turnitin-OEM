@@ -45,6 +45,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+search_logger = logging.getLogger("detector.academic_search")
 
 OPENALEX_URL = "https://api.openalex.org/works"
 
@@ -749,11 +750,16 @@ def search_literature(
         params["api_key"] = OPENALEX_API_KEY
 
     for attempt in range(3):
+        started = time.monotonic()
         try:
             response = requests.get(
                 OPENALEX_URL,
                 params=params,
                 timeout=20,
+            )
+            search_logger.info(
+                "[OpenAlex] attempt=%d/3 http_status=%d duration_ms=%.0f",
+                attempt + 1, response.status_code, (time.monotonic() - started) * 1000,
             )
 
             if response.status_code == 200:
@@ -870,15 +876,15 @@ def search_literature(
                 503,
                 504,
             ):
-                logger.warning(
-                    "[OpenAlex] HTTP %s "
-                    "(percobaan %s/3)",
-                    response.status_code,
-                    attempt + 1,
+                retry = attempt < 2
+                backoff = 2 ** attempt if retry else 0
+                search_logger.warning(
+                    "[OpenAlex] http_status=%d retry=%s backoff_s=%d",
+                    response.status_code, retry, backoff,
                 )
 
-                if attempt < 2:
-                    time.sleep(2 ** attempt)
+                if retry:
+                    time.sleep(backoff)
 
                 continue
 
@@ -896,25 +902,24 @@ def search_literature(
         except (
             requests.exceptions.Timeout,
             requests.exceptions.ConnectionError,
-        ):
-            logger.warning(
-                "[OpenAlex] Koneksi gagal "
-                "(percobaan %s/3)",
-                attempt + 1,
+        ) as error:
+            retry = attempt < 2
+            backoff = 2 ** attempt if retry else 0
+            search_logger.warning(
+                "[OpenAlex] attempt=%d/3 exception=%s duration_ms=%.0f retry=%s backoff_s=%d",
+                attempt + 1, type(error).__name__, (time.monotonic() - started) * 1000,
+                retry, backoff,
             )
 
-            if attempt < 2:
-                time.sleep(2 ** attempt)
-
+            if retry:
+                time.sleep(backoff)
 
         except (
             ValueError,
             TypeError,
             KeyError,
         ) as exc:
-            logger.error(
-                "Respons OpenAlex tidak valid"
-            )
+            search_logger.warning("[OpenAlex] response_invalid exception=%s", type(exc).__name__)
 
             raise RuntimeError(
                 "Pencarian OpenAlex gagal: "
@@ -922,7 +927,12 @@ def search_literature(
                 "Scan dibatalkan agar hasil tidak parsial."
             ) from exc
 
-
+        except requests.RequestException as error:
+            search_logger.warning(
+                "[OpenAlex] attempt=%d/3 exception=%s duration_ms=%.0f retry=False",
+                attempt + 1, type(error).__name__, (time.monotonic() - started) * 1000,
+            )
+            raise
 
     logger.error(
         "OpenAlex tidak tersedia setelah "

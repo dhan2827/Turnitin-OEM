@@ -85,7 +85,11 @@ class SemanticScholarClientTests(SimpleTestCase):
     def test_retries_timeout_and_rate_limit_with_retry_after(self):
         clock = [10.0]
         request_times = []
-        responses = iter([requests.Timeout(), reply(429, headers={"Retry-After": "2"}), reply(payload={"data": []})])
+        responses = iter([
+            requests.Timeout("mock-key; cuplikan rahasia"),
+            reply(429, headers={"Retry-After": "2"}),
+            reply(payload={"data": []}),
+        ])
 
         def get(*args, **kwargs):
             request_times.append(clock[0])
@@ -101,21 +105,40 @@ class SemanticScholarClientTests(SimpleTestCase):
             semantic_scholar.time, "monotonic", side_effect=lambda: clock[0],
         ), patch.object(semantic_scholar.time, "sleep", side_effect=sleep), patch.object(
             semantic_scholar.requests, "get", side_effect=get,
-        ):
-            self.assertEqual(self.search(), [])
-            self.assertEqual(self.search(), [])
+        ), self.assertLogs("detector.academic_search", level="INFO") as logs:
+            self.assertEqual(self.search("cuplikan rahasia"), [])
+            self.assertEqual(self.search("cuplikan rahasia"), [])
 
         self.assertEqual(request_times, [10.0, 11.0, 13.0])
+        output = "\n".join(logs.output)
+        for diagnostic in ("exception=Timeout", "retry=True", "http_status=429",
+                           "http_status=200", "duration_ms=", "cache=hit", "cache=miss"):
+            self.assertIn(diagnostic, output)
+        self.assertNotIn("mock-key", output)
+        self.assertNotIn("cuplikan rahasia", output)
 
-    def test_long_rate_limit_cooldown_does_not_block_or_send_more_requests(self):
+    def test_long_cooldown_skips_uncached_requests_then_allows_recovery(self):
+        responses = [
+            reply(payload={"data": [paper()]}),
+            reply(429, headers={"Retry-After": "60"}),
+            reply(payload={"data": [paper()]}),
+        ]
         with patch.object(semantic_scholar, "_next_request", 0), patch.object(
-            semantic_scholar.requests, "get", return_value=reply(429, headers={"Retry-After": "60"}),
+            semantic_scholar.time, "monotonic", return_value=10,
+        ) as clock, patch.object(
+            semantic_scholar.requests, "get", side_effect=responses,
         ) as get:
+            cached_results = self.search("Pencarian tersimpan")
+            clock.return_value = 11
             with self.assertRaises(semantic_scholar.SemanticScholarError):
                 self.search()
             with self.assertRaisesMessage(semantic_scholar.SemanticScholarError, "Batas laju"):
                 self.search("Permintaan akademik berbeda")
-        get.assert_called_once()
+            self.assertEqual(self.search("Pencarian tersimpan"), cached_results)
+            self.assertEqual(get.call_count, 2)
+            clock.return_value = 71
+            self.assertEqual(self.search("Permintaan akademik berbeda"), cached_results)
+        self.assertEqual(get.call_count, 3)
 
     def test_invalid_payload_and_auth_failure_are_not_cached_or_retried(self):
         with patch.object(semantic_scholar, "_wait_for_request_slot"), patch.object(
@@ -143,11 +166,16 @@ class CombinedSourceTests(SimpleTestCase):
 
         with patch.object(full_pipeline, "search_literature", side_effect=[[], [openalex]]), patch.object(
             full_pipeline, "search_semantic_scholar", side_effect=[[unique, by_title, by_doi], []],
-        ):
+        ), self.assertLogs("detector.academic_search", level="INFO") as logs:
             sources, stats = full_pipeline.collect_sources("Dokumen lampiran", ["Cuplikan lain"], "")
 
         self.assertEqual(sources, [openalex, unique])
         self.assertEqual(stats["duplicate"], 2)
+        self.assertEqual(stats["openalex_fetched"], 1)
+        self.assertEqual(stats["semantic_scholar_fetched"], 3)
+        self.assertEqual(stats["before_deduplication"], 4)
+        self.assertEqual(stats["after_deduplication"], 2)
+        self.assertIn("openalex_fetched=1 semantic_scholar_fetched=3", "\n".join(logs.output))
 
     def test_continues_with_openalex_when_semantic_scholar_fails(self):
         source = {"title": "Sumber OpenAlex", "doi": "10.1234/oa", "text": DOCUMENT_TEXT}
@@ -155,7 +183,25 @@ class CombinedSourceTests(SimpleTestCase):
             full_pipeline, "search_semantic_scholar", side_effect=semantic_scholar.SemanticScholarError("unavailable"),
         ) as search:
             self.assertEqual(full_pipeline.collect_sources("Dokumen lampiran", ["Cuplikan lain"], "")[0], [source])
-        search.assert_called_once()
+        self.assertEqual(search.call_count, 2)
+
+    def test_later_query_recovers_after_semantic_scholar_retry_exhaustion(self):
+        source = {"title": "Sumber OpenAlex", "doi": "10.1234/oa", "text": DOCUMENT_TEXT}
+        responses = [
+            requests.ReadTimeout(), requests.ReadTimeout(), requests.ReadTimeout(),
+            reply(payload={"data": [paper()]}),
+        ]
+        cache.clear()
+        self.addCleanup(cache.clear)
+        with patch.object(full_pipeline, "search_literature", return_value=[source]), patch.object(
+            semantic_scholar, "_wait_for_request_slot",
+        ), patch.object(semantic_scholar.time, "sleep"), patch.object(
+            semantic_scholar.requests, "get", side_effect=responses,
+        ) as get:
+            sources, stats = full_pipeline.collect_sources("Dokumen lampiran", ["Cuplikan lain"], "")
+        self.assertEqual(get.call_count, 4)
+        self.assertEqual([item["title"] for item in sources], ["Sumber OpenAlex", paper()["title"]])
+        self.assertEqual(stats["semantic_scholar_fetched"], 1)
 
     def test_reports_failure_if_both_providers_fail(self):
         with patch.object(full_pipeline, "search_literature", side_effect=RuntimeError("unavailable")), patch.object(
