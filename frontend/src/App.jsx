@@ -138,8 +138,7 @@ function App() {
   }
 
   
-  // Popup ketika pencarian jurnal OpenAlex gagal.
-  // Tidak mengubah backend, model AI, atau logika scan.
+  // Popup ketika pencarian sumber akademik gagal.
   useEffect(() => {
     if (!token || busy) return
 
@@ -147,7 +146,8 @@ function App() {
 
     const literatureFailed =
       errorText.includes('pencarian openalex gagal') ||
-      errorText.includes('openalex tidak tersedia')
+      errorText.includes('openalex tidak tersedia') ||
+      errorText.includes('pencarian sumber akademik gagal')
 
     if (!literatureFailed) return
 
@@ -260,8 +260,7 @@ function App() {
       </h2>
 
       <p class="antikopas-literature-description">
-        Sistem belum berhasil mengambil seluruh sumber
-        akademik dari OpenAlex.
+        Layanan pencarian sumber akademik sedang bermasalah.
         Analisis dibatalkan agar hasil kemiripan
         tidak menyesatkan.
         Silakan coba lagi.

@@ -1,3 +1,4 @@
+import logging
 import math
 import re
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from requests import RequestException
 
 from sentence_transformers import (
     CrossEncoder,
@@ -24,6 +26,13 @@ from .openalex import (
     get_open_access_pdf_urls,
     upgrade_source_to_fulltext,
 )
+from .semantic_scholar import (
+    SemanticScholarError,
+    configured_api_key,
+    search_semantic_scholar,
+)
+
+logger = logging.getLogger(__name__)
 
 
 # ==================================================
@@ -38,7 +47,7 @@ CROSS_ENCODER_MODEL = (
     / "antikopas-cross-encoder"
 )
 
-OPENALEX_PER_PAGE = 25
+SOURCES_PER_PROVIDER = 25
 MAX_CANDIDATES = 50
 MAX_FULLTEXT_PDF_ATTEMPTS = 2
 MAX_MATCHED_SOURCES = 20
@@ -824,6 +833,12 @@ def collect_sources(
     seen_ids = set()
 
     stats = Counter()
+    semantic_scholar_key = configured_api_key()
+    openalex_results = []
+    semantic_scholar_results = []
+    openalex_available = True
+    semantic_scholar_available = bool(semantic_scholar_key)
+    search_succeeded = False
 
     queries = create_search_queries(
         document_title,
@@ -839,105 +854,128 @@ def collect_sources(
     )
 
     for query_index, query in enumerate(queries, start=1):
-        results = search_literature(
-            query,
-            per_page=OPENALEX_PER_PAGE,
-            metadata_only=True,
-        ) or []
+        if openalex_available:
+            try:
+                openalex_results.extend(search_literature(
+                    query,
+                    per_page=SOURCES_PER_PROVIDER,
+                    metadata_only=True,
+                ) or [])
+                search_succeeded = True
+            except (RuntimeError, RequestException) as exc:
+                if not semantic_scholar_key:
+                    if isinstance(exc, RequestException):
+                        raise RuntimeError("Pencarian OpenAlex gagal: koneksi bermasalah.") from None
+                    raise
+                openalex_available = False
+                logger.warning("OpenAlex tidak tersedia untuk pencarian ini.")
 
-        stats["fetched"] += len(results)
+        if semantic_scholar_available:
+            try:
+                semantic_scholar_results.extend(search_semantic_scholar(
+                    query,
+                    per_page=SOURCES_PER_PROVIDER,
+                    api_key=semantic_scholar_key,
+                ))
+                search_succeeded = True
+            except SemanticScholarError:
+                semantic_scholar_available = False
+                logger.warning("Semantic Scholar tidak tersedia untuk pencarian ini.")
 
-        for item in results:
-            if not isinstance(item, dict):
-                continue
+        query_fraction = query_index / total_queries
+        report_pipeline_progress(
+            progress_callback,
+            16 + (11 * query_fraction),
+            "Mencari sumber akademik",
+            f"Pencarian {query_index} dari {total_queries} selesai.",
+        )
 
-            title = str(
-                item.get("title") or ""
-            ).strip()
+    # Keep OpenAlex metadata when the same work appears in both providers.
+    results = openalex_results + semantic_scholar_results
+    stats["fetched"] = len(results)
+    for item in results:
+        if not isinstance(item, dict):
+            continue
 
-            abstract = str(
-                item.get("text") or ""
-            ).strip()
+        title = str(
+            item.get("title") or ""
+        ).strip()
 
-            doi = normalize_doi(
-                item.get("doi")
+        abstract = str(
+            item.get("text") or ""
+        ).strip()
+
+        doi = normalize_doi(
+            item.get("doi")
+        )
+
+        source_key = str(
+            item.get("source_id")
+            or item.get("openalex_id")
+            or ""
+        ).strip().casefold()
+
+        title_key = normalize_title(title)
+
+        if (
+            not title
+            or len(abstract.split()) < 20
+        ):
+            stats["no_abstract"] += 1
+            continue
+
+        if REQUIRE_DOI and not doi:
+            stats["no_doi"] += 1
+            continue
+
+        work_type = str(
+            item.get("type") or ""
+        ).strip().casefold()
+
+        if (
+            work_type
+            and work_type != "article"
+        ):
+            stats["not_article"] += 1
+            continue
+
+        if is_self_match(
+            item,
+            document_title,
+            document_doi,
+        ):
+            stats["self_match"] += 1
+            continue
+
+        if (
+            (title_key and title_key in seen_titles)
+            or (doi and doi in seen_dois)
+            or (
+                source_key
+                and source_key in seen_ids
             )
+        ):
+            stats["duplicate"] += 1
+            continue
 
-            source_key = str(
-                item.get("source_id")
-                or item.get("openalex_id")
-                or ""
-            ).strip().casefold()
-
-            title_key = normalize_title(title)
-
-            if (
-                not title
-                or len(abstract.split()) < 20
-            ):
-                stats["no_abstract"] += 1
-                continue
-
-            if REQUIRE_DOI and not doi:
-                stats["no_doi"] += 1
-                continue
-
-            work_type = str(
-                item.get("type") or ""
-            ).strip().casefold()
-
-            if (
-                work_type
-                and work_type != "article"
-            ):
-                stats["not_article"] += 1
-                continue
-
-            if is_self_match(
-                item,
-                document_title,
-                document_doi,
-            ):
-                stats["self_match"] += 1
-                continue
-
-            if (
-                title_key in seen_titles
-                or (doi and doi in seen_dois)
-                or (
-                    source_key
-                    and source_key in seen_ids
-                )
-            ):
-                stats["duplicate"] += 1
-                continue
-
+        if title_key:
             seen_titles.add(title_key)
 
-            if doi:
-                seen_dois.add(doi)
+        if doi:
+            seen_dois.add(doi)
 
-            if source_key:
-                seen_ids.add(source_key)
+        if source_key:
+            seen_ids.add(source_key)
 
-            sources.append(item)
-
-        if total_queries:
-            query_fraction = query_index / total_queries
-            report_pipeline_progress(
-                progress_callback,
-                16 + (11 * query_fraction),
-                "Mencari sumber akademik",
-                f"Pencarian {query_index} dari {total_queries} selesai.",
-            )
+        sources.append(item)
 
     print(
-        "[OpenAlex] Kandidat ditemukan:",
+        "[Sumber akademik] Kandidat ditemukan:",
         stats["fetched"],
     )
 
     print(
-        "[OpenAlex] Alasan penolakan:",
+        "[Sumber akademik] Alasan penolakan:",
         {
             key: stats[key]
             for key in (
@@ -951,11 +989,16 @@ def collect_sources(
     )
 
     print(
-        "[OpenAlex] Lolos seleksi metadata:",
+        "[Sumber akademik] Lolos seleksi metadata:",
         len(sources),
     )
 
-    if stats["fetched"] == 0:
+    if semantic_scholar_key and not search_succeeded:
+        raise RuntimeError(
+            "Pencarian sumber akademik gagal: OpenAlex dan Semantic Scholar tidak tersedia."
+        )
+
+    if not semantic_scholar_key and stats["fetched"] == 0:
         raise RuntimeError(
             "OpenAlex tidak mengembalikan hasil. "
             "Cek koneksi atau API."
@@ -1179,9 +1222,9 @@ def analyze_with_openalex(
         preprocessing_started,
     )
 
-    # C. OPENALEX
+    # C. PENCARIAN SUMBER AKADEMIK
 
-    openalex_started = time.perf_counter()
+    search_started = time.perf_counter()
 
     literature, source_stats = collect_sources(
         document_title,
@@ -1191,8 +1234,8 @@ def analyze_with_openalex(
     )
 
     log_stage_timing(
-        "OpenAlex search",
-        openalex_started,
+        "Academic source search",
+        search_started,
     )
 
     if not literature:
@@ -1911,6 +1954,7 @@ def analyze_with_openalex(
             chunk_index
         ].append({
             "_source_index": source_index,
+            # Legacy ID field also carries namespaced IDs from other providers.
             "openalex_id": (
                 source.get("source_id")
                 or source.get("openalex_id")
