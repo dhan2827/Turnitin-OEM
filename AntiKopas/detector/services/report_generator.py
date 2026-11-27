@@ -15,6 +15,8 @@ generate_report(
     matched_sources,
     source_similarities=None,
     chunks=None,
+    *,
+    provider_stats=None,
 )
 
 Catatan:
@@ -994,6 +996,8 @@ def generate_report(
     matched_sources,
     source_similarities=None,
     chunks=None,
+    *,
+    provider_stats=None,
 ):
     """Laporan ringkasan dan bukti; kontrak data dari views.py tetap sama."""
     output_path = Path(output_path)
@@ -1060,8 +1064,20 @@ def generate_report(
             "Nilai 0% tidak menjamin dokumen bebas kemiripan.",
             styles["note"],
         ),
-        section_heading("SUMBER AKADEMIK / RINGKASAN", styles),
     ])
+    if provider_stats:
+        elements.append(section_heading("KONTRIBUSI PENYEDIA SUMBER", styles))
+        for provider, label in (("openalex", "OpenAlex"), ("semantic_scholar", "Semantic Scholar")):
+            counts = provider_stats.get(provider, {})
+            elements.append(Paragraph(
+                f"<b>{label}</b> | {counts.get('fetched', 0)} kandidat, "
+                f"{counts.get('after_deduplication', 0)} unik, {counts.get('ranked', 0)} dipilih, "
+                f"{counts.get('fulltext_used', 0)}/{counts.get('fulltext_attempted', 0)} PDF digunakan, "
+                f"{counts.get('matched_before_citations', 0)} cocok sebelum filter sitasi, "
+                f"{counts.get('reported_sources', 0)} masuk laporan.",
+                styles["small"],
+            ))
+    elements.append(section_heading("SUMBER AKADEMIK / RINGKASAN", styles))
     evidence_groups = []
     for number, source in enumerate(valid_sources, start=1):
         color = SOURCE_COLORS[(number - 1) % len(SOURCE_COLORS)]
@@ -1153,4 +1169,6 @@ def generate_report(
     print("[AntiKopas Report] PDF dibuat:", output_path)
     print("[AntiKopas Report] Semantic Coverage:", f"{score_percent:.2f}%")
     print("[AntiKopas Report] Sumber:", len(valid_sources))
+    if provider_stats:
+        print("[AntiKopas Report] Kontribusi penyedia:", provider_stats)
     return str(output_path)

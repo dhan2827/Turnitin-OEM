@@ -407,6 +407,8 @@ def analyze_antikopas(
         "raw_similarity_index": raw_index[
             "similarity_index"
         ],
+        "citation_stats": citation_stats,
+        "provider_stats": getattr(document_results, "provider_stats", {}),
         "raw_total_chunks": raw_index[
             "total_chunks"
         ],

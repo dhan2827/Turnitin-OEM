@@ -15,7 +15,7 @@ from pypdf import PdfReader
 from rest_framework.test import APIClient
 
 from .models import AnalysisJob, SourceJournal
-from .services import full_pipeline, semantic_scholar
+from .services import full_pipeline, openalex, semantic_scholar
 
 
 DOCUMENT_TEXT = (
@@ -44,6 +44,23 @@ def paper(title="Validasi Dokumen Akademik", doi="10.1234/validation", paper_id=
         "externalIds": {"DOI": doi},
         "abstract": DOCUMENT_TEXT,
     }
+
+
+class FullTextCacheTests(SimpleTestCase):
+    def test_transient_pdf_failure_is_not_cached_but_success_is(self):
+        url = "https://example.org/recovery.pdf"
+        extracted = {"text": DOCUMENT_TEXT, "pages": 1}
+        openalex._cached_pdf_text.cache_clear()
+        self.addCleanup(openalex._cached_pdf_text.cache_clear)
+        with patch.object(
+            openalex, "download_pdf_bytes", side_effect=[None, b"mock PDF"],
+        ) as download, patch.object(openalex, "extract_pdf_fulltext", return_value=extracted):
+            self.assertIsNone(openalex.retrieve_pdf_text(url))
+            recovered = openalex.retrieve_pdf_text(url)
+            self.assertEqual(recovered, extracted)
+            recovered["text"] = "changed"
+            self.assertEqual(openalex.retrieve_pdf_text(url), extracted)
+        self.assertEqual(download.call_count, 2)
 
 
 class SemanticScholarClientTests(SimpleTestCase):
@@ -169,7 +186,10 @@ class CombinedSourceTests(SimpleTestCase):
         ), self.assertLogs("detector.academic_search", level="INFO") as logs:
             sources, stats = full_pipeline.collect_sources("Dokumen lampiran", ["Cuplikan lain"], "")
 
-        self.assertEqual(sources, [openalex, unique])
+        self.assertEqual(sources, [
+            {**openalex, "provider": "openalex"},
+            {**unique, "provider": "semantic_scholar"},
+        ])
         self.assertEqual(stats["duplicate"], 2)
         self.assertEqual(stats["openalex_fetched"], 1)
         self.assertEqual(stats["semantic_scholar_fetched"], 3)
@@ -182,7 +202,9 @@ class CombinedSourceTests(SimpleTestCase):
         with patch.object(full_pipeline, "search_literature", return_value=[source]), patch.object(
             full_pipeline, "search_semantic_scholar", side_effect=semantic_scholar.SemanticScholarError("unavailable"),
         ) as search:
-            self.assertEqual(full_pipeline.collect_sources("Dokumen lampiran", ["Cuplikan lain"], "")[0], [source])
+            self.assertEqual(full_pipeline.collect_sources("Dokumen lampiran", ["Cuplikan lain"], "")[0], [
+                {**source, "provider": "openalex"},
+            ])
         self.assertEqual(search.call_count, 2)
 
     def test_later_query_recovers_after_semantic_scholar_retry_exhaustion(self):
@@ -231,6 +253,109 @@ class CombinedSourceTests(SimpleTestCase):
 
 @patch.dict(os.environ, TEST_CONFIGURATION)
 class SemanticScholarDetectionTests(TestCase):
+    def test_repeated_scan_keeps_ranking_fulltext_citations_and_report_consistent(self):
+        client = APIClient()
+        client.force_authenticate(user=User.objects.create_user(username="consistency-tester"))
+        doc = Document()
+        doc.add_paragraph(DOCUMENT_TEXT)
+        buffer = BytesIO()
+        doc.save(buffer)
+
+        abstract_index = {}
+        for position, word in enumerate(DOCUMENT_TEXT.split()):
+            abstract_index.setdefault(word, []).append(position)
+        works = [
+            {
+                "id": f"https://openalex.org/W{letter}",
+                "display_name": f"Jurnal OpenAlex {letter}",
+                "doi": f"https://doi.org/10.1234/{letter}",
+                "abstract_inverted_index": abstract_index,
+                "best_oa_location": {"is_oa": True, "pdf_url": f"https://example.org/{letter}.pdf"},
+            }
+            for letter in ("a", "c")
+        ]
+        queries = []
+        semantic_payload = {"data": [paper(doi="10.1234/b")]}
+
+        def mock_search(url, **kwargs):
+            if url == openalex.OPENALEX_URL:
+                queries.append(("openalex", kwargs["params"]["search"]))
+                return reply(payload={"results": works})
+            if url == semantic_scholar.SEARCH_URL:
+                queries.append(("semantic_scholar", kwargs["params"]["query"]))
+                return reply(payload=semantic_payload)
+            self.fail("Unexpected outbound request")
+
+        cache.clear()
+        openalex._cached_pdf_text.cache_clear()
+        self.addCleanup(cache.clear)
+        self.addCleanup(openalex._cached_pdf_text.cache_clear)
+        with TemporaryDirectory() as directory, override_settings(
+            BASE_DIR=Path(directory), MEDIA_ROOT=Path(directory) / "media",
+        ), patch.object(semantic_scholar.requests, "get", side_effect=mock_search), patch.object(
+            semantic_scholar, "_wait_for_request_slot",
+        ), patch.object(
+            openalex, "is_safe_public_url", return_value=True,
+        ), patch.object(
+            openalex, "download_pdf_bytes", side_effect=lambda url: url.encode(),
+        ) as download, patch.object(
+            openalex, "extract_pdf_fulltext", side_effect=lambda data: {
+                "text": DOCUMENT_TEXT + (" (Santoso, 2023)." if data.endswith(b"/a.pdf") else ""),
+                "pages": 1,
+            },
+        ), patch.object(
+            full_pipeline, "MAX_CANDIDATES", 2,
+        ), patch.object(
+            full_pipeline.embedding_model, "encode", side_effect=lambda texts, **kwargs: torch.ones((len(texts), 2)),
+        ), patch.object(
+            full_pipeline.cross_encoder, "predict", side_effect=lambda pairs, **kwargs: [3.5] * len(pairs),
+        ):
+            snapshots = []
+            query_batches = []
+            for scan in range(4):
+                queries.clear()
+                if scan == 2:
+                    works.reverse()
+                    cache.clear()
+                if scan == 3:
+                    semantic_payload = {"unexpected": "invalid provider response"}
+                    cache.clear()
+                upload = SimpleUploadedFile("test.docx", buffer.getvalue())
+                response = client.post("/api/detect/", {"title": "Dokumen lampiran", "file": upload}, format="multipart")
+                self.assertEqual(response.status_code, 200, response.json())
+                result = response.json()
+                pdf = PdfReader(Path(directory) / "reports" / result["report_filename"])
+                report_text = "\n".join(page.extract_text() for page in pdf.pages)
+                snapshots.append(({
+                    key: result[key] for key in (
+                        "raw_similarity_index", "similarity_index", "citation_stats", "matched_sources",
+                        "matched_chunks", "total_chunks", "chunks", "source_similarities", "provider_stats",
+                    )
+                }, report_text))
+                query_batches.append(queries.copy())
+
+        self.assertEqual(snapshots[0], snapshots[1])
+        self.assertEqual(snapshots[0], snapshots[2])
+        self.assertEqual(query_batches[0], query_batches[2])
+        self.assertEqual(query_batches[1], [entry for entry in query_batches[0] if entry[0] == "openalex"])
+        self.assertEqual(
+            [call.args[0] for call in download.call_args_list],
+            ["https://example.org/a.pdf", "https://example.org/c.pdf"],
+        )
+        result, report_text = snapshots[0]
+        self.assertEqual(result["citation_stats"]["excluded_source_matches"], 1)
+        self.assertEqual(result["provider_stats"]["openalex"]["fulltext_used"], 1)
+        self.assertEqual(result["provider_stats"]["openalex"]["matched_before_citations"], 1)
+        self.assertEqual(result["provider_stats"]["openalex"]["reported_sources"], 0)
+        self.assertEqual(result["provider_stats"]["semantic_scholar"]["reported_sources"], 1)
+        self.assertIn("KONTRIBUSI PENYEDIA SUMBER", report_text)
+        self.assertIn("Semantic Scholar", report_text)
+        degraded, _ = snapshots[3]
+        self.assertGreater(degraded["provider_stats"]["semantic_scholar"]["query_failures"], 0)
+        self.assertEqual(degraded["provider_stats"]["semantic_scholar"]["reported_sources"], 0)
+        self.assertEqual(degraded["provider_stats"]["openalex"]["fulltext_used"], 2)
+        self.assertEqual(degraded["matched_sources"][0]["doi"], "https://doi.org/10.1234/c")
+
     def test_detects_and_reports_semantic_scholar_match_when_openalex_fails(self):
         user = User.objects.create_user(username="scholar-tester")
         client = APIClient()

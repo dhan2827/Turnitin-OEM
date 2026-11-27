@@ -535,26 +535,32 @@ def extract_pdf_fulltext(pdf_data):
 # 8. CACHE TEKS PDF
 # ============================================================
 
+class _PDFTextUnavailable(Exception):
+    pass
+
+
 @lru_cache(maxsize=16)
-def retrieve_pdf_text(pdf_url):
-    """
-    Cache hasil ekstraksi agar URL PDF yang
-    sama tidak perlu diunduh berulang.
-    """
-
+def _cached_pdf_text(pdf_url):
     pdf_data = download_pdf_bytes(pdf_url)
+    result = extract_pdf_fulltext(pdf_data) if pdf_data else None
+    if not result:
+        raise _PDFTextUnavailable()
+    return result
 
-    if not pdf_data:
+
+def retrieve_pdf_text(pdf_url):
+    """Cache successful extraction so transient failures can recover."""
+    try:
+        return _cached_pdf_text(pdf_url).copy()
+    except _PDFTextUnavailable:
         return None
-
-    return extract_pdf_fulltext(pdf_data)
 
 
 # ============================================================
 # 9. MENGAMBIL FULL TEXT SATU JURNAL
 # ============================================================
 
-def get_work_fulltext(work):
+def get_work_fulltext(work, *, pdf_urls=None):
     """
     Mencoba URL PDF OA secara berurutan.
 
@@ -568,7 +574,8 @@ def get_work_fulltext(work):
     Jika gagal, mengembalikan None.
     """
 
-    pdf_urls = get_open_access_pdf_urls(work)
+    if pdf_urls is None:
+        pdf_urls = get_open_access_pdf_urls(work)
 
     for pdf_url in pdf_urls:
         result = retrieve_pdf_text(pdf_url)
@@ -664,7 +671,7 @@ def build_source_record(work):
 # 11. UPGRADE RECORD DENGAN FULL TEXT
 # ============================================================
 
-def upgrade_source_to_fulltext(source):
+def upgrade_source_to_fulltext(source, *, pdf_urls=None):
     """
     Mengambil PDF untuk satu record jurnal.
 
@@ -683,7 +690,7 @@ def upgrade_source_to_fulltext(source):
     if not isinstance(source, dict):
         return source
 
-    fulltext_result = get_work_fulltext(source)
+    fulltext_result = get_work_fulltext(source, pdf_urls=pdf_urls)
 
     if not fulltext_result:
         source["fulltext_status"] = (

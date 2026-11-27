@@ -833,6 +833,13 @@ def collect_sources(
     seen_ids = set()
 
     stats = Counter(before_deduplication=0)
+    provider_stats = {
+        provider: dict.fromkeys((
+            "queries", "query_failures", "fetched", "before_deduplication", "after_deduplication",
+            "ranked", "fulltext_attempted", "fulltext_used", "matched_before_citations",
+        ), 0)
+        for provider in ("openalex", "semantic_scholar")
+    }
     semantic_scholar_key = configured_api_key()
     openalex_results = []
     semantic_scholar_results = []
@@ -854,6 +861,7 @@ def collect_sources(
 
     for query_index, query in enumerate(queries, start=1):
         if openalex_available:
+            provider_stats["openalex"]["queries"] += 1
             try:
                 openalex_results.extend(search_literature(
                     query,
@@ -862,6 +870,7 @@ def collect_sources(
                 ) or [])
                 search_succeeded = True
             except (RuntimeError, RequestException) as exc:
+                provider_stats["openalex"]["query_failures"] += 1
                 if not semantic_scholar_key:
                     if isinstance(exc, RequestException):
                         raise RuntimeError("Pencarian OpenAlex gagal: koneksi bermasalah.") from None
@@ -870,6 +879,7 @@ def collect_sources(
                 logger.warning("OpenAlex tidak tersedia untuk pencarian ini.")
 
         if semantic_scholar_key:
+            provider_stats["semantic_scholar"]["queries"] += 1
             try:
                 semantic_scholar_results.extend(search_semantic_scholar(
                     query,
@@ -878,6 +888,7 @@ def collect_sources(
                 ))
                 search_succeeded = True
             except SemanticScholarError as error:
+                provider_stats["semantic_scholar"]["query_failures"] += 1
                 logger.warning(
                     "[Semantic Scholar] query_failed index=%d/%d exception=%s",
                     query_index, total_queries, type(error).__name__,
@@ -892,11 +903,19 @@ def collect_sources(
         )
 
     # Keep OpenAlex metadata when the same work appears in both providers.
-    results = openalex_results + semantic_scholar_results
+    results = [
+        (provider, item)
+        for provider, items in (
+            ("openalex", openalex_results), ("semantic_scholar", semantic_scholar_results)
+        )
+        for item in items
+    ]
     stats["openalex_fetched"] = len(openalex_results)
     stats["semantic_scholar_fetched"] = len(semantic_scholar_results)
+    provider_stats["openalex"]["fetched"] = len(openalex_results)
+    provider_stats["semantic_scholar"]["fetched"] = len(semantic_scholar_results)
     stats["fetched"] = len(results)
-    for item in results:
+    for provider, item in results:
         if not isinstance(item, dict):
             continue
 
@@ -951,6 +970,7 @@ def collect_sources(
             continue
 
         stats["before_deduplication"] += 1
+        provider_stats[provider]["before_deduplication"] += 1
         if (
             (title_key and title_key in seen_titles)
             or (doi and doi in seen_dois)
@@ -971,7 +991,8 @@ def collect_sources(
         if source_key:
             seen_ids.add(source_key)
 
-        sources.append(item)
+        sources.append({**item, "provider": provider})
+        provider_stats[provider]["after_deduplication"] += 1
 
     stats["after_deduplication"] = len(sources)
     logger.info(
@@ -1006,7 +1027,7 @@ def collect_sources(
             "Cek koneksi atau API."
         )
 
-    return sources, dict(stats)
+    return sources, {**stats, "providers": provider_stats}
 
 
 # ==================================================
@@ -1019,8 +1040,12 @@ class PipelineResults(list):
     diagnostic_code = ""
     diagnostic_message = ""
 
+    def __init__(self, chunks=(), *, provider_stats=None):
+        super().__init__(chunks)
+        self.provider_stats = provider_stats if provider_stats is not None else {}
 
-def empty_results(chunks, diagnostic_code="", diagnostic_message=""):
+
+def empty_results(chunks, diagnostic_code="", diagnostic_message="", *, provider_stats=None):
     results = PipelineResults([
         {
             "chunk_index": index,
@@ -1031,7 +1056,7 @@ def empty_results(chunks, diagnostic_code="", diagnostic_message=""):
             chunks,
             start=1,
         )
-    ])
+    ], provider_stats=provider_stats)
     results.diagnostic_code = diagnostic_code
     results.diagnostic_message = diagnostic_message
     return results
@@ -1234,6 +1259,7 @@ def analyze_with_openalex(
         extract_document_doi(clean_text),
         progress_callback=progress_callback,
     )
+    provider_stats = source_stats["providers"]
 
     log_stage_timing(
         "Academic source search",
@@ -1252,11 +1278,13 @@ def analyze_with_openalex(
                 chunks,
                 "self_match_excluded",
                 "Sumber yang sama dengan dokumen upload sengaja dikecualikan dari perhitungan.",
+                provider_stats=provider_stats,
             )
         return empty_results(
             chunks,
             "no_sources",
             "Tidak ada sumber akademik yang lolos seleksi untuk dibandingkan.",
+            provider_stats=provider_stats,
         )
 
     # D. POTONG TEKS SUMBER
@@ -1284,7 +1312,7 @@ def analyze_with_openalex(
             "Menyiapkan hasil pemeriksaan",
             "Teks sumber yang dapat dibandingkan tidak tersedia.",
         )
-        return empty_results(chunks)
+        return empty_results(chunks, provider_stats=provider_stats)
 
     report_pipeline_progress(
         progress_callback,
@@ -1380,15 +1408,23 @@ def analyze_with_openalex(
             score,
         )
 
+    # Use source identity to break score ties independently of API result order.
+    source_keys = [
+        (
+            normalize_doi(source.get("doi")),
+            normalize_title(source.get("title")),
+            str(source.get("source_id") or source.get("openalex_id") or "").casefold(),
+        )
+        for source in literature
+    ]
     ordered_indices = sorted(
         range(len(literature)),
-        key=lambda index: best_source_scores[index],
-        reverse=True,
-    )
+        key=lambda index: (-best_source_scores[index], source_keys[index]),
+    )[:MAX_CANDIDATES]
 
-    selected_sources = set(
-        ordered_indices[:MAX_CANDIDATES]
-    )
+    selected_sources = set(ordered_indices)
+    for source_index in ordered_indices:
+        provider_stats[literature[source_index]["provider"]]["ranked"] += 1
 
     report_pipeline_progress(
         progress_callback,
@@ -1445,6 +1481,8 @@ def analyze_with_openalex(
             continue
 
         fulltext_attempted += 1
+        provider = provider_stats[source["provider"]]
+        provider["fulltext_attempted"] += 1
         report_pipeline_progress(
             progress_callback,
             57 + (5 * fulltext_attempted / max(1, MAX_FULLTEXT_PDF_ATTEMPTS)),
@@ -1459,10 +1497,11 @@ def analyze_with_openalex(
 
         # Ambil teks lengkap dari PDF.
         # Jika gagal, abstrak tetap digunakan.
-        upgrade_source_to_fulltext(source)
+        upgrade_source_to_fulltext(source, pdf_urls=pdf_urls)
 
         if source.get("text_scope") == "full_text":
             fulltext_success += 1
+            provider["fulltext_used"] += 1
 
             print(
                 "[FullText] Ekstraksi berhasil:",
@@ -1533,7 +1572,7 @@ def analyze_with_openalex(
                 "Menyiapkan hasil pemeriksaan",
                 "Teks lengkap sumber tidak menghasilkan bagian yang dapat dibandingkan.",
             )
-            return empty_results(chunks)
+            return empty_results(chunks, provider_stats=provider_stats)
 
         print(
             "[FullText] Total potongan teks:",
@@ -1667,8 +1706,7 @@ def analyze_with_openalex(
 
         top_sources = sorted(
             strongest_sources.items(),
-            key=lambda item: item[1][0],
-            reverse=True,
+            key=lambda item: (-item[1][0], source_keys[item[0]]),
         )[:MAX_SOURCE_PAIRS_PER_CHUNK]
 
         for source_index, data in top_sources:
@@ -1793,7 +1831,7 @@ def analyze_with_openalex(
             "Menyiapkan hasil pemeriksaan",
             "Tidak ada pasangan teks yang memenuhi kriteria validasi.",
         )
-        return empty_results(chunks)
+        return empty_results(chunks, provider_stats=provider_stats)
 
     # H. CROSS ENCODER V2
 
@@ -1955,6 +1993,7 @@ def analyze_with_openalex(
             chunk_index
         ].append({
             "_source_index": source_index,
+            "provider": source["provider"],
             # Legacy ID field also carries namespaced IDs from other providers.
             "openalex_id": (
                 source.get("source_id")
@@ -2010,10 +2049,10 @@ def analyze_with_openalex(
     for matches in matches_by_chunk:
         matches.sort(
             key=lambda match: (
-                match["cross_score"],
-                match["embedding_score"],
+                -match["cross_score"],
+                -match["embedding_score"],
+                source_keys[match["_source_index"]],
             ),
-            reverse=True,
         )
 
         del matches[MAX_MATCHES_PER_CHUNK:]
@@ -2081,10 +2120,10 @@ def analyze_with_openalex(
 
     qualified_sources.sort(
         key=lambda item: (
-            item[1],
-            item[2],
+            -item[1],
+            -item[2],
+            source_keys[item[0]],
         ),
-        reverse=True,
     )
 
     accepted_sources = {
@@ -2093,6 +2132,8 @@ def analyze_with_openalex(
             :MAX_MATCHED_SOURCES
         ]
     }
+    for source_index in accepted_sources:
+        provider_stats[literature[source_index]["provider"]]["matched_before_citations"] += 1
 
     # M. SUSUN OUTPUT FINAL
 
@@ -2227,7 +2268,7 @@ def analyze_with_openalex(
     print("====================================")
     print()
 
-    pipeline_results = PipelineResults(document_results)
+    pipeline_results = PipelineResults(document_results, provider_stats=provider_stats)
     if matched_chunks == 0:
         pipeline_results.diagnostic_code = "no_match_found"
         pipeline_results.diagnostic_message = (

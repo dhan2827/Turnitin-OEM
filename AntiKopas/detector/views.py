@@ -522,6 +522,10 @@ def detect_similarity(request):
         "source_similarities",
         []
     )
+    provider_stats = {
+        provider: {**counts, "reported_sources": 0}
+        for provider, counts in analysis.get("provider_stats", {}).items()
+    }
 
     # Simpan hasil analisis sementara.
     # Status tetap PROCESSING sampai laporan PDF berhasil disimpan.
@@ -605,6 +609,7 @@ def detect_similarity(request):
                 continue
 
             source_data = {
+                "provider": match.get("provider"),
                 "title": match.get("title"),
                 "year": match.get("year"),
                 "doi": match.get("doi"),
@@ -643,6 +648,9 @@ def detect_similarity(request):
             matched_sources.append(
                 source_data
             )
+            provider = source_data["provider"]
+            if provider in provider_stats:
+                provider_stats[provider]["reported_sources"] += 1
 
     # --------------------------------------
     # H. DIREKTORI REPORT
@@ -717,6 +725,7 @@ def detect_similarity(request):
             # dan source_excerpt yang menjadi
             # bukti perbandingan.
             chunks=document_results,
+            provider_stats=provider_stats,
 
         )
 
@@ -808,6 +817,9 @@ def detect_similarity(request):
         "matched_sources": matched_sources,
 
         "source_similarities": source_similarities,
+        "raw_similarity_index": analysis.get("raw_similarity_index", similarity_index),
+        "citation_stats": analysis.get("citation_stats", {}),
+        "provider_stats": provider_stats,
 
         "diagnostic_code": analysis.get("diagnostic_code", ""),
 
