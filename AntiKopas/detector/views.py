@@ -621,6 +621,7 @@ def detect_similarity(request):
             source_data = {
                 "provider": match.get("provider"),
                 "title": match.get("title"),
+                "authors": match.get("authors", []),
                 "year": match.get("year"),
                 "doi": match.get("doi"),
                 "url": match.get("url"),
@@ -737,6 +738,8 @@ def detect_similarity(request):
             chunks=document_results,
             provider_stats=provider_stats,
             source_search=analysis.get("source_search"),
+            report_id=f"AK-{analysis_job.pk}",
+            checked_at=timezone.localtime(analysis_job.started_at),
 
         )
 

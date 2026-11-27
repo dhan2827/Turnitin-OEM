@@ -29,7 +29,7 @@ def cached_search(provider, query, parameters, load, *, refresh=False):
     if not (ttl or empty_ttl):
         return load()
 
-    key = search_cache_key("search-v2", provider, query, parameters)
+    key = search_cache_key("search-v3", provider, query, parameters)
     cached = None if refresh else cache.get(key)
     if cached is not None:
         logger.info("[%s] cache=hit candidates=%d", provider, len(cached))

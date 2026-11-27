@@ -334,6 +334,7 @@ class SemanticScholarDetectionTests(TestCase):
             {
                 "id": f"https://openalex.org/W{letter}",
                 "display_name": f"Jurnal OpenAlex {letter}",
+                "authorships": [{"author": {"display_name": "Penulis OpenAlex Uji"}}],
                 "doi": f"https://doi.org/10.1234/{letter}",
                 "abstract_inverted_index": abstract_index,
                 "best_oa_location": {"is_oa": True, "pdf_url": f"https://example.org/{letter}.pdf"},
@@ -341,7 +342,7 @@ class SemanticScholarDetectionTests(TestCase):
             for letter in ("a", "c")
         ]
         queries = []
-        semantic_payload = {"data": [paper(doi="10.1234/b")]}
+        semantic_payload = {"data": [{**paper(doi="10.1234/b"), "authors": [{"name": "Penulis Semantic Uji"}]}]}
 
         def mock_search(url, **kwargs):
             if url == openalex.OPENALEX_URL:
@@ -394,6 +395,9 @@ class SemanticScholarDetectionTests(TestCase):
                 result = response.json()
                 pdf = PdfReader(Path(directory) / "reports" / result["report_filename"])
                 report_text = "\n".join(page.extract_text() for page in pdf.pages)
+                report_id = f"ID laporan: AK-{result['analysis_id']}"
+                self.assertIn(report_id, report_text)
+                report_text = report_text.replace(report_id, "")
                 snapshots.append(({
                     key: result[key] for key in (
                         "raw_similarity_index", "similarity_index", "citation_stats", "matched_sources",
@@ -420,14 +424,16 @@ class SemanticScholarDetectionTests(TestCase):
         self.assertEqual(result["provider_stats"]["openalex"]["matched_before_citations"], 1)
         self.assertEqual(result["provider_stats"]["openalex"]["reported_sources"], 0)
         self.assertEqual(result["provider_stats"]["semantic_scholar"]["reported_sources"], 1)
-        self.assertIn("KONTRIBUSI PENYEDIA SUMBER", report_text)
-        self.assertIn("Semantic Scholar", report_text)
+        self.assertIn("Penulis: Penulis Semantic Uji", report_text)
+        self.assertNotIn("KONTRIBUSI PENYEDIA SUMBER", report_text)
+        self.assertNotIn("Semantic Scholar", report_text)
         degraded, _ = snapshots[3]
         self.assertGreater(degraded["provider_stats"]["semantic_scholar"]["query_failures"], 0)
         self.assertEqual(degraded["provider_stats"]["semantic_scholar"]["reported_sources"], 0)
         self.assertEqual(degraded["provider_stats"]["openalex"]["fulltext_used"], 2)
         self.assertEqual(degraded["matched_sources"][0]["doi"], "https://doi.org/10.1234/c")
-        self.assertIn("Pencarian sumber parsial", snapshots[3][1])
+        self.assertIn("Pencarian sumber belum lengkap", snapshots[3][1])
+        self.assertIn("Penulis: Penulis OpenAlex Uji", snapshots[3][1])
         self.assertTrue(search_metadata[3]["partial"])
         self.assertEqual(search_metadata[0]["ranked_out"], 1)
         self.assertTrue(search_metadata[3]["fulltext_limit_reached"])

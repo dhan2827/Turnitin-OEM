@@ -29,7 +29,8 @@ Catatan:
 import re
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
+from uuid import uuid4
 from xml.sax.saxutils import escape, quoteattr
 
 from reportlab.lib import colors
@@ -96,15 +97,23 @@ class NumberedReportCanvas(Canvas):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._report_pages = []
+        self._page_bookmarks = []
+
+    def bookmarkHorizontalAbsolute(self, key, top, left=0, fit="XYZ", **kwargs):
+        # The PDF page reference advances during replay, not during layout.
+        self._page_bookmarks.append((key, top, left, fit, kwargs))
 
     def showPage(self):
         self._report_pages.append(dict(self.__dict__))
+        self._page_bookmarks = []
         self._startPage()
 
     def save(self):
         page_count = len(self._report_pages)
         for state in self._report_pages:
             self.__dict__.update(state)
+            for key, top, left, fit, options in self._page_bookmarks:
+                super().bookmarkHorizontalAbsolute(key, top, left=left, fit=fit, **options)
             self.saveState()
             self.setFillColor(MUTED)
             self.setFont(FONT_REGULAR, 7)
@@ -246,7 +255,10 @@ def valid_url(value):
     if not url or len(url) > 2048:
         return ""
 
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return ""
 
     if parsed.scheme.lower() not in (
         "http",
@@ -392,85 +404,89 @@ def embedding_score_value(match):
 
 
 def collect_source_evidence(source, chunks):
-    """
-    Ambil bukti asli dari output pipeline.
-
-    Maksimal dua contoh per sumber.
-    Mengutamakan skor CrossEncoder tinggi.
-    """
-
+    """Select existing evidence for the report without inferring text alignment."""
     if not isinstance(chunks, (list, tuple)):
-        return []
-
+        return [], False
     evidence = []
-
-    for chunk in chunks:
+    for chunk in chunks or ():
         if not isinstance(chunk, dict):
             continue
-
-        document_text = readable_text(
-            chunk.get("chunk_text")
-        )
-
-        chunk_index = chunk.get(
-            "chunk_index",
-            "-",
-        )
-
-        if not document_text:
+        document_text = str(chunk.get("chunk_text") or "")
+        if not document_text.strip():
             continue
-
         for match in chunk.get("matches") or []:
-            if not isinstance(match, dict):
+            if not matches_same_source(source, match) or not match.get("matched"):
                 continue
+            source_text = str(match.get("source_excerpt") or "")
+            if source_text.strip():
+                evidence.append({
+                    "document_text": document_text,
+                    "source_text": source_text,
+                    "cross_score": match.get("cross_score"),
+                    "text_alignment": match.get("text_alignment"),
+                    "semantic_match": match.get("evidence_validation") == "semantic_candidate",
+                    "review_suggested": match.get("review_suggested") is True,
+                })
 
-            if not match.get("matched", False):
+    evidence.sort(key=lambda item: safe_number(item["cross_score"], default=float("-inf")), reverse=True)
+    selected = evidence[:MAX_EVIDENCE_PER_SOURCE]
+    return [format_evidence(item) for item in selected], len(selected) < len(evidence)
+
+
+def excerpt_end(text):
+    if len(text) <= MAX_EVIDENCE_CHARACTERS:
+        return len(text)
+    end = MAX_EVIDENCE_CHARACTERS
+    # Prefer an intact word at the edge while bounding even unbroken strings.
+    if not text[end].isspace():
+        boundary = text.rfind(" ", end - 60, end)
+        if boundary >= 0:
+            return boundary
+    return end
+
+
+def format_evidence(item):
+    texts = (item["document_text"], item["source_text"])
+    ends = [excerpt_end(text) for text in texts]
+    spans = [[], []]
+    alignment = item["text_alignment"]
+    if isinstance(alignment, list):
+        for entry in alignment:
+            if not isinstance(entry, dict):
                 continue
-
-            if not matches_same_source(
-                source,
-                match,
-            ):
+            pairs = [(entry.get(f"{side}_start"), entry.get(f"{side}_end")) for side in ("document", "source")]
+            if not all(type(start) is int and type(end) is int and 0 <= start < end <= limit
+                       for (start, end), limit in zip(pairs, ends)):
                 continue
-
-            source_text = readable_text(
-                match.get("source_excerpt")
-            )
-
-            if not source_text:
+            matches = [readable_text(text[start:end]).casefold() for text, (start, end) in zip(texts, pairs)]
+            if matches[0] != matches[1] or not re.search(r"\w", matches[0]):
                 continue
+            for side, span in enumerate(pairs):
+                spans[side].append(span)
 
-            evidence.append({
-                "chunk_index": chunk_index,
-                "document_text": document_text,
-                "source_text": source_text,
-                "embedding_model": (
-                    embedding_model_name(match)
-                ),
-                "embedding_score": (
-                    embedding_score_value(match)
-                ),
-                "cross_score": (
-                    match.get("cross_score")
-                ),
-                "text_scope": (
-                    match.get("text_scope")
-                    or match.get("source_text_scope")
-                    or source.get("text_scope")
-                ),
-            })
+    markup = []
+    for text, end, text_spans in zip(texts, ends, spans):
+        parts, cursor = [], 0
+        for start, stop in sorted(text_spans):
+            if start < cursor:
+                continue
+            parts.extend((
+                escape(text[cursor:start]),
+                '<span backColor="#EDF4FA"><b>' + escape(text[start:stop]) + '</b></span>',
+            ))
+            cursor = stop
+        parts.append(escape(text[cursor:end].rstrip()))
+        markup.append("".join(parts) + ("..." if end < len(text) else ""))
 
-            break
+    labels = []
+    if spans[0]:
+        labels.append("Kemiripan tekstual")
+    elif item["semantic_match"]:
+        labels.append("Kemiripan semantik")
+    if item["review_suggested"]:
+        labels.append("Perlu tinjauan")
+    return (*markup, " · ".join(labels), any(end < len(text) for text, end in zip(texts, ends)))
 
-    evidence.sort(
-        key=lambda item: safe_number(
-            item.get("cross_score"),
-            default=float("-inf"),
-        ),
-        reverse=True,
-    )
-
-    return evidence[:MAX_EVIDENCE_PER_SOURCE]
 
 
 def detect_pipeline_model(chunks):
@@ -646,7 +662,7 @@ def draw_page_decoration(canvas, doc):
     canvas.drawRightString(
         PAGE_WIDTH - RIGHT_MARGIN,
         PAGE_HEIGHT - 17 * mm,
-        datetime.now().strftime("%d-%m-%Y"),
+        doc.report_date.strftime("%d-%m-%Y"),
     )
 
     canvas.setStrokeColor(BORDER)
@@ -999,6 +1015,8 @@ def generate_report(
     *,
     provider_stats=None,
     source_search=None,
+    report_id=None,
+    checked_at=None,
 ):
     """Laporan ringkasan dan bukti; kontrak data dari views.py tetap sama."""
     output_path = Path(output_path)
@@ -1026,6 +1044,12 @@ def generate_report(
         "AKSourcePercent", parent=styles["body"], fontName=FONT_BOLD,
         fontSize=13, leading=18, spaceAfter=0,
     )
+    summary_title_style = ParagraphStyle(
+        "AKSummarySource", parent=styles["source_title"], leading=13.5, spaceAfter=3,
+    )
+    summary_metadata_style = ParagraphStyle(
+        "AKSummaryMetadata", parent=styles["small"], fontSize=7.75, leading=10.5, spaceAfter=1,
+    )
     doc = SimpleDocTemplate(
         str(output_path), pagesize=A4,
         rightMargin=RIGHT_MARGIN, leftMargin=LEFT_MARGIN,
@@ -1033,11 +1057,15 @@ def generate_report(
         title="AntiKopas - Laporan Kemiripan Dokumen", author="AntiKopas",
         subject="Ringkasan hasil dan sumber kemiripan",
     )
+    doc.report_date = checked_at or datetime.now()
+    report_id = report_id or f"AK-{uuid4().hex[:12].upper()}"
     elements = [
         Spacer(1, 5 * mm),
         Paragraph("ANTIKOPAS LAPORAN KEMIRIPAN", styles["brand"]),
         Paragraph("Laporan hasil pemeriksaan kemiripan dokumen akademik", styles["subtitle"]),
         Paragraph(safe_text(title, "Dokumen tanpa judul"), title_style),
+        Paragraph(f"ID laporan: {safe_text(report_id)}", styles["small"]),
+        Spacer(1, 2 * mm),
     ]
     metrics = []
     for value, label in [
@@ -1068,52 +1096,72 @@ def generate_report(
     ])
     if source_search and source_search.get("partial"):
         elements.append(Paragraph(
-            "Pencarian sumber parsial. Sebagian permintaan ke penyedia gagal.",
+            "Pencarian sumber belum lengkap. Sebagian sumber mungkin belum tercakup dalam hasil ini.",
             styles["note"],
         ))
-    if provider_stats:
-        elements.append(section_heading("KONTRIBUSI PENYEDIA SUMBER", styles))
-        for provider, label in (("openalex", "OpenAlex"), ("semantic_scholar", "Semantic Scholar")):
-            counts = provider_stats.get(provider, {})
-            elements.append(Paragraph(
-                f"<b>{label}</b> | {counts.get('fetched', 0)} kandidat, "
-                f"{counts.get('after_deduplication', 0)} unik, {counts.get('ranked', 0)} dipilih, "
-                f"{counts.get('fulltext_used', 0)}/{counts.get('fulltext_attempted', 0)} PDF digunakan, "
-                f"{counts.get('matched_before_citations', 0)} cocok sebelum filter sitasi, "
-                f"{counts.get('reported_sources', 0)} masuk laporan.",
-                styles["small"],
-            ))
     elements.append(section_heading("SUMBER AKADEMIK / RINGKASAN", styles))
-    evidence_groups = []
-    for number, source in enumerate(valid_sources, start=1):
-        color = SOURCE_COLORS[(number - 1) % len(SOURCE_COLORS)]
+    if valid_sources:
+        elements.append(Paragraph(
+            "Persentase antarsumber dapat tumpang tindih jika bagian dokumen yang sama cocok "
+            "dengan beberapa sumber. Persentase tersebut tidak dapat dijumlahkan langsung.",
+            styles["note"],
+        ))
+    source_rows = []
+    for source in valid_sources:
         stats = find_source_statistics(source, source_similarities)
-        coverage = stats.get("similarity_percentage") if isinstance(stats, dict) else None
-        coverage_label = f"{safe_number(coverage):.2f}%" if coverage is not None else "-"
-        details = [Paragraph(safe_text(source.get("title"), "Judul tidak tersedia"), styles["source_title"])]
+        coverage = safe_number(stats.get("similarity_percentage"), None) if stats else None
+        source_rows.append((source, coverage))
+    source_rows.sort(key=lambda row: (row[1] is None, -(row[1] or 0)))
+
+    evidence_groups = []
+    excerpts_selected = False
+    for number, (source, coverage) in enumerate(source_rows, start=1):
+        color = SOURCE_COLORS[(number - 1) % len(SOURCE_COLORS)]
+        coverage_label = f"{coverage:.2f}%" if coverage is not None else "-"
+        title_text = readable_text(source.get("title"), limit=360)
+        title_markup = safe_text(title_text, "Judul tidak tersedia")
+        number_markup = str(number)
+        evidence, omitted = collect_source_evidence(source, chunks)
+        if evidence:
+            title_markup = (
+                f'<a name="summary-source-{number}"/>'
+                f'<link href="#evidence-source-{number}">{title_markup}</link>'
+            )
+            number_markup = f'<link href="#evidence-source-{number}">{number}</link>'
+            evidence_groups.append((number, title_text, color, evidence))
+            excerpts_selected |= omitted or any(item[3] for item in evidence)
+        details = [Paragraph(title_markup, summary_title_style)]
+        authors = source.get("authors")
+        if isinstance(authors, (list, tuple)):
+            names = [readable_text(name, limit=100) for name in authors if isinstance(name, str) and name.strip()]
+            if names:
+                author_text = ", ".join(names[:4]) + (" dkk." if len(names) > 4 else "")
+                details.append(Paragraph(f"Penulis: {safe_text(author_text)}", summary_metadata_style))
         year = safe_text(source.get("year"), "Tidak tercatat")
-        details.append(Paragraph(f"Tahun: {year} | Sumber akademik", styles["small"]))
-        link = source.get("doi") or source.get("url")
+        details.append(Paragraph(f"Tahun: {year} | Sumber akademik", summary_metadata_style))
+        doi = source.get("doi")
+        doi_value = re.sub(r"^doi\s*:\s*", "", readable_text(doi), flags=re.IGNORECASE)
+        link = valid_url(doi)
+        if not link and re.fullmatch(r"10\.\d{4,9}/\S+", doi_value):
+            link = "https://doi.org/" + quote(doi_value, safe="/:;()")
+        link = link or valid_url(source.get("url"))
         if link:
-            details.append(url_paragraph(link, styles["small"]))
+            details.append(url_paragraph(link, summary_metadata_style))
         row = Table([[
-            Paragraph(str(number), badge_style),
-            Paragraph(f'<font color="{color}">{coverage_label}</font>', source_percent_style),
+            Paragraph(f"<nobr>{number_markup}</nobr>", badge_style),
+            Paragraph(f'<nobr><font color="{color}">{coverage_label}</font></nobr>', source_percent_style),
             details,
-        ]], colWidths=[24, 62, CONTENT_WIDTH - 86], hAlign="LEFT")
+        ]], colWidths=[30, 74, CONTENT_WIDTH - 104], hAlign="LEFT")
         row.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (0, 0), colors.HexColor(color)),
             ("LINEBELOW", (1, 0), (-1, -1), 0.5, BORDER),
             ("VALIGN", (0, 0), (1, 0), "MIDDLE"),
             ("VALIGN", (2, 0), (2, 0), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 10),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
             ("LEFTPADDING", (1, 0), (1, 0), 9),
         ]))
-        elements.extend([row, Spacer(1, 2 * mm)])
-        evidence = collect_source_evidence(source, chunks)
-        if evidence:
-            evidence_groups.append((number, source, color, evidence))
+        elements.extend([row, Spacer(1, 1 * mm)])
     if not valid_sources:
         elements.append(Paragraph(
             "Tidak ditemukan sumber dengan kemiripan yang sesuai "
@@ -1124,50 +1172,62 @@ def generate_report(
             "Cuplikan pembanding belum tersedia pada laporan ini. "
             "Tanda '-' berarti persentase sumber tidak tersedia.", styles["note"],
         ))
+    evidence_intro = []
     if evidence_groups:
-        elements.extend([
-            PageBreak(),
+        elements.append(PageBreak())
+        evidence_intro = [
             Paragraph("BUKTI KEMIRIPAN TEKS", styles["brand"]),
             Paragraph(
                 "Bandingkan cuplikan dokumen dengan sumber bernomor dan berwarna sama.",
                 styles["subtitle"],
             ),
-        ])
-    for number, source, color, evidence in evidence_groups:
-        elements.extend([
-            CondPageBreak(65 * mm),
-            Paragraph(
-                f'<font color="{color}">[{number}]</font> ' +
-                safe_text(source.get("title"), "Judul tidak tersedia"),
-                title_style,
-            ),
-        ])
+        ]
+        if excerpts_selected:
+            evidence_intro.append(Paragraph(
+                "Laporan ini menampilkan cuplikan terpilih dari bukti kemiripan.",
+                styles["note"],
+            ))
+    for number, source_title, color, evidence in evidence_groups:
         ink = colors.HexColor(color)
         tint = colors.Color(
             0.93 + ink.red * 0.07, 0.93 + ink.green * 0.07, 0.93 + ink.blue * 0.07,
         )
-        highlighted = ParagraphStyle(
-            f"AKHighlight{number}", parent=styles["body"],
+        document_style = ParagraphStyle(
+            f"AKExcerpt{number}", parent=styles["body"],
             backColor=tint, borderColor=ink, borderWidth=0.5,
             borderPadding=9, spaceBefore=4, spaceAfter=15,
-            splitLongWords=True,
         )
-        for example, item in enumerate(evidence, start=1):
-            elements.extend([
-                CondPageBreak(45 * mm),
-                Paragraph(f"CUPLIKAN {example}", styles["label"]),
+        for example, (document_markup, source_markup, labels, _) in enumerate(evidence, start=1):
+            pair = evidence_intro
+            evidence_intro = []
+            if example == 1:
+                pair.append(Paragraph(
+                    f'<a name="evidence-source-{number}"/>'
+                    f'<font color="{color}">[{number}]</font> ' +
+                    safe_text(source_title, "Judul tidak tersedia"), title_style,
+                ))
+            caption = f"CUPLIKAN {example}" if example == 1 else f"CUPLIKAN {example} · SUMBER [{number}]"
+            pair.append(Paragraph(
+                caption + f'&nbsp;&nbsp;<font size="7.5"><link href="#summary-source-{number}" '
+                'color="#2369A8">Kembali ke ringkasan sumber</link></font>',
+                styles["label"],
+            ))
+            if labels:
+                pair.append(Paragraph(labels, styles["small"]))
+            pair.extend([
                 Spacer(1, 3 * mm),
                 Paragraph(
                     f'<b><font color="{color}">[{number}] Dokumen yang diperiksa</font></b><br/>' +
-                    safe_text(item.get("document_text")), highlighted,
+                    document_markup, document_style,
                 ),
                 Paragraph(f"CUPLIKAN SUMBER [{number}]", styles["label"]),
                 Spacer(1, 2 * mm),
-                Paragraph(safe_text(item.get("source_text")), styles["body"]),
+                Paragraph(source_markup, styles["body"]),
                 Spacer(1, 3 * mm),
                 HRFlowable(width="100%", thickness=0.5, color=BORDER),
                 Spacer(1, 5 * mm),
             ])
+            elements.append(KeepTogether(pair))
     doc.build(
         elements, onFirstPage=draw_page_decoration,
         onLaterPages=draw_page_decoration, canvasmaker=NumberedReportCanvas,

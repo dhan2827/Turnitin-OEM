@@ -16,7 +16,7 @@ from .openalex import clean_search_query
 logger = logging.getLogger("detector.academic_search")
 
 SEARCH_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
-FIELDS = "paperId,title,abstract,year,externalIds,isOpenAccess,openAccessPdf"
+FIELDS = "paperId,title,authors,abstract,year,externalIds,isOpenAccess,openAccessPdf"
 TIMEOUT = (3.05, 8)
 MAX_ATTEMPTS = 3
 REQUEST_INTERVAL = 1.0
@@ -163,10 +163,17 @@ def _source_record(paper):
     pdf_url = pdf.get("url") if isinstance(pdf, dict) and paper.get("isOpenAccess") is True else None
     oa_location = {"is_oa": True, "pdf_url": pdf_url} if isinstance(pdf_url, str) and pdf_url else None
     year = paper.get("year")
+    authors = paper.get("authors")
+    author_names = [
+        name.strip()
+        for author in authors
+        if isinstance(author, dict) and isinstance(name := author.get("name"), str) and name.strip()
+    ] if isinstance(authors, list) else []
 
     return {
         "source_id": f"semantic-scholar:{paper_id}",
         "title": title.strip(),
+        "authors": author_names,
         "year": year if type(year) is int and 1 <= year <= 9999 else None,
         "doi": doi_url,
         "url": f"https://www.semanticscholar.org/paper/{quote(paper_id, safe='')}",

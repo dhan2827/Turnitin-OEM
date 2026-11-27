@@ -57,7 +57,7 @@ CROSS_ENCODER_MODEL = (
 )
 
 # Bump when query generation, candidate normalization or deduplication changes.
-CANDIDATE_PIPELINE_VERSION = "academic-v2-candidates-v1"
+CANDIDATE_PIPELINE_VERSION = "academic-v2-candidates-v2"
 SOURCES_PER_PROVIDER = 25
 MAX_CANDIDATES = 50
 MAX_FULLTEXT_PDF_ATTEMPTS = 2
@@ -2061,6 +2061,7 @@ def analyze_with_openalex(
                 or source.get("openalex_id")
             ),
             "title": source.get("title"),
+            "authors": source.get("authors", []),
             "year": source.get("year"),
             "doi": source.get("doi"),
             "url": source.get("url"),
@@ -2078,6 +2079,7 @@ def analyze_with_openalex(
             # Bukti pasangan persis yang
             # diterima Cross Encoder.
             "source_excerpt": source_text,
+            "review_suggested": evidence_audit["review_suggested"],
 
             # Asal teks bukti untuk laporan.
             "text_scope": source.get(

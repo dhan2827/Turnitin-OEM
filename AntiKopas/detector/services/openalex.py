@@ -634,10 +634,19 @@ def build_source_record(work):
         for location in (work.get("locations") or [])
         if isinstance(location, dict)
     ]
+    authorships = work.get("authorships")
+    authors = []
+    if isinstance(authorships, list):
+        for entry in authorships:
+            author = entry.get("author") if isinstance(entry, dict) else None
+            name = author.get("display_name") if isinstance(author, dict) else None
+            if isinstance(name, str) and name.strip():
+                authors.append(name.strip())
 
     record = {
         "source_id": work.get("id"),
         "title": work.get("display_name"),
+        "authors": authors,
         "year": work.get("publication_year"),
         "doi": work.get("doi"),
         "url": (
