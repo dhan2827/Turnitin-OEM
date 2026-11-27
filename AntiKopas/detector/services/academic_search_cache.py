@@ -1,4 +1,4 @@
-"""Private Django cache for public source metadata and candidate snapshots."""
+"""Process-local Django cache and retry helpers for academic searches."""
 
 import json
 import logging
@@ -29,7 +29,7 @@ def cached_search(provider, query, parameters, load, *, refresh=False):
     if not (ttl or empty_ttl):
         return load()
 
-    key = search_cache_key("search-v3", provider, query, parameters)
+    key = search_cache_key("search-v4", provider, query, parameters)
     cached = None if refresh else cache.get(key)
     if cached is not None:
         logger.info("[%s] cache=hit candidates=%d", provider, len(cached))
@@ -58,10 +58,3 @@ def retry_delay(retry_after, attempt):
             except (ValueError, OverflowError, TypeError, OSError):
                 pass
     return minimum + uniform(0.0, 0.25)
-
-
-def cache_candidate_snapshot(key, sources, stats):
-    ttl = settings.ACADEMIC_CANDIDATE_SNAPSHOT_TTL_SECONDS
-    if not sources:
-        ttl = min(ttl, settings.ACADEMIC_SEARCH_EMPTY_TTL_SECONDS)
-    cache.set(key, (sources, stats), ttl)

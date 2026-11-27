@@ -13,7 +13,6 @@ from pathlib import Path
 import numpy as np
 import torch
 from django.conf import settings
-from django.core.cache import cache
 from requests import RequestException
 
 from sentence_transformers import (
@@ -21,7 +20,8 @@ from sentence_transformers import (
     util,
 )
 
-from .academic_search_cache import cache_candidate_snapshot, search_cache_key
+from .academic_search_cache import search_cache_key
+from .candidate_snapshot_store import read_candidate_snapshot, write_candidate_snapshot
 from .cloudflare_embeddings import CloudflareBGEEmbedding
 
 from .document_analyzer import chunk_text
@@ -871,19 +871,19 @@ def collect_sources(
         snapshot_key = search_cache_key(
             "candidates", CANDIDATE_PIPELINE_VERSION, snapshot_scope, document_hash,
             document_title, document_doi, queries,
-            (OPENALEX_URL, bool(OPENALEX_API_KEY)),
-            (SEMANTIC_SCHOLAR_URL, SEMANTIC_SCHOLAR_FIELDS, bool(semantic_scholar_key)),
+            (OPENALEX_URL, OPENALEX_API_KEY),
+            (SEMANTIC_SCHOLAR_URL, SEMANTIC_SCHOLAR_FIELDS, semantic_scholar_key),
             (SOURCES_PER_PROVIDER, REQUIRE_DOI, MAX_CANDIDATES, MAX_FULLTEXT_PDF_ATTEMPTS),
         )
-        cached = None if refresh_sources else cache.get(snapshot_key)
-        if cached is not None:
-            sources, cached_stats = cached
-            cached_stats["snapshot_status"] = "hit"
-            logger.info("[Sumber akademik] snapshot=hit candidates=%d", len(sources))
-            report_pipeline_progress(
-                progress_callback, 27, "Mencari sumber akademik", "Snapshot kandidat digunakan.",
-            )
-            return sources, cached_stats
+        if not refresh_sources:
+            saved = read_candidate_snapshot(snapshot_key)
+            if saved and saved.is_fresh():
+                saved.stats["snapshot_status"] = "hit"
+                logger.info("[Sumber akademik] snapshot=hit candidates=%d", len(saved.sources))
+                report_pipeline_progress(
+                    progress_callback, 27, "Mencari sumber akademik", "Menggunakan sumber tersimpan.",
+                )
+                return saved.sources, saved.stats
         snapshot_status = "refresh" if refresh_sources else "miss"
 
     total_queries = len(queries)
@@ -934,6 +934,20 @@ def collect_sources(
             "Mencari sumber akademik",
             f"Pencarian {query_index} dari {total_queries} selesai.",
         )
+
+    partial = any(counts["query_failures"] for counts in provider_stats.values())
+    if partial and snapshot_key:
+        saved = read_candidate_snapshot(snapshot_key)
+        if saved and saved.can_fallback():
+            saved.stats["snapshot_status"] = "stale_on_error"
+            logger.warning(
+                "[Sumber akademik] snapshot=stale_on_error candidates=%d query_failures=%s",
+                len(saved.sources), {provider: counts["query_failures"] for provider, counts in provider_stats.items()},
+            )
+            report_pipeline_progress(
+                progress_callback, 27, "Mencari sumber akademik", "Menggunakan sumber tersimpan.",
+            )
+            return saved.sources, saved.stats
 
     # Keep OpenAlex metadata when the same work appears in both providers.
     results = [
@@ -1052,7 +1066,6 @@ def collect_sources(
     if queries and not search_succeeded:
         raise RuntimeError("Pencarian sumber akademik gagal: penyedia yang aktif tidak tersedia.")
 
-    partial = any(counts["query_failures"] for counts in provider_stats.values())
     result_stats = {
         **stats, "providers": provider_stats, "search_partial": partial, "snapshot_status": snapshot_status,
     }
@@ -1060,7 +1073,7 @@ def collect_sources(
         if partial:
             result_stats["snapshot_status"] = "partial"
         else:
-            cache_candidate_snapshot(snapshot_key, sources, result_stats)
+            write_candidate_snapshot(snapshot_key, sources, result_stats)
     logger.info("[Sumber akademik] snapshot=%s partial=%s", result_stats["snapshot_status"], partial)
     return sources, result_stats
 
@@ -1306,6 +1319,7 @@ def analyze_with_openalex(
     search_metadata = {
         "partial": source_stats["search_partial"],
         "snapshot_status": source_stats["snapshot_status"],
+        "stored_sources": source_stats["snapshot_status"] in {"hit", "stale_on_error"},
         "ranking_limit": MAX_CANDIDATES,
         "ranked_out": 0,
         "fulltext_attempt_limit": MAX_FULLTEXT_PDF_ATTEMPTS,

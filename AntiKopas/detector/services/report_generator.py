@@ -1099,6 +1099,11 @@ def generate_report(
             "Pencarian sumber belum lengkap. Sebagian sumber mungkin belum tercakup dalam hasil ini.",
             styles["note"],
         ))
+    if source_search and source_search.get("stored_sources"):
+        elements.append(Paragraph(
+            "Pemeriksaan ini menggunakan sumber yang tersimpan dari pencarian sebelumnya.",
+            styles["note"],
+        ))
     elements.append(section_heading("SUMBER AKADEMIK / RINGKASAN", styles))
     if valid_sources:
         elements.append(Paragraph(

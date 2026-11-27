@@ -762,7 +762,7 @@ def search_literature(
     limit = max(1, min(int(per_page), 100))
     if metadata_only and settings.configured:
         return cached_search(
-            "OpenAlex", clean_query, (OPENALEX_URL, limit, bool(OPENALEX_API_KEY)),
+            "OpenAlex", clean_query, (OPENALEX_URL, limit, OPENALEX_API_KEY),
             lambda: _search_openalex(clean_query, limit, metadata_only), refresh=refresh,
         )
     return _search_openalex(clean_query, limit, metadata_only)

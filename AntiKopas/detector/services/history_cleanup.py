@@ -10,6 +10,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from detector.models import AnalysisJob, Document, Report
+from .candidate_snapshot_store import cleanup_candidate_snapshots
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,7 @@ def run_cleanup_loop(stop, interval):
                 logger.exception("Worker cleanup gagal; akan mencoba pada putaran berikutnya.")
             finally:
                 close_old_connections()
+            cleanup_candidate_snapshots()
             stop.wait(interval)
     finally:
         connections.close_all()

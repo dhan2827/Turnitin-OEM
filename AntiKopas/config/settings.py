@@ -124,16 +124,26 @@ HISTORY_CLEANUP_INTERVAL_SECONDS = positive_number_setting(
     "HISTORY_CLEANUP_INTERVAL_SECONDS", 60
 )
 
-def cache_ttl_setting(name, default):
+def cache_ttl_setting(name, default, *, maximum=None):
     value = int(os.getenv(name, default))
     if value < 0:
         raise ValueError(f"{name} harus berupa bilangan bulat nonnegatif.")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} tidak boleh melebihi {maximum}.")
     return value
 
 
-ACADEMIC_SEARCH_CACHE_TTL_SECONDS = cache_ttl_setting("ACADEMIC_SEARCH_CACHE_TTL_SECONDS", 900)
+ACADEMIC_SEARCH_CACHE_TTL_SECONDS = cache_ttl_setting("ACADEMIC_SEARCH_CACHE_TTL_SECONDS", 86400)
 ACADEMIC_SEARCH_EMPTY_TTL_SECONDS = cache_ttl_setting("ACADEMIC_SEARCH_EMPTY_TTL_SECONDS", 60)
-ACADEMIC_CANDIDATE_SNAPSHOT_TTL_SECONDS = cache_ttl_setting("ACADEMIC_CANDIDATE_SNAPSHOT_TTL_SECONDS", 900)
+ACADEMIC_CANDIDATE_SNAPSHOT_TTL_SECONDS = cache_ttl_setting("ACADEMIC_CANDIDATE_SNAPSHOT_TTL_SECONDS", 86400)
+ACADEMIC_CANDIDATE_SNAPSHOT_STALE_MAX_AGE_SECONDS = cache_ttl_setting(
+    "ACADEMIC_CANDIDATE_SNAPSHOT_STALE_MAX_AGE_SECONDS", 604800, maximum=604800,
+)
+ACADEMIC_CANDIDATE_SNAPSHOT_MAX_ENTRIES = cache_ttl_setting("ACADEMIC_CANDIDATE_SNAPSHOT_MAX_ENTRIES", 256)
+ACADEMIC_CANDIDATE_SNAPSHOT_MAX_BYTES = cache_ttl_setting("ACADEMIC_CANDIDATE_SNAPSHOT_MAX_BYTES", 33554432)
+ACADEMIC_CANDIDATE_SNAPSHOT_PATH = Path(os.getenv(
+    "ACADEMIC_CANDIDATE_SNAPSHOT_PATH", BASE_DIR / ".candidate-snapshots" / "snapshots.sqlite3",
+))
 
 ROOT_URLCONF = 'config.urls'
 

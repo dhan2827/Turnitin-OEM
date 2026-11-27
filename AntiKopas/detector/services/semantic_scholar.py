@@ -21,7 +21,8 @@ TIMEOUT = (3.05, 8)
 MAX_ATTEMPTS = 3
 REQUEST_INTERVAL = 1.0
 MAX_WAIT = 5.0
-RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+RATE_LIMIT_COOLDOWN = 30.0
+RETRYABLE_STATUS = {500, 502, 503, 504}
 
 _request_lock = Lock()
 _next_request = 0.0
@@ -123,12 +124,21 @@ def _search(query, limit, api_key):
                 raise SemanticScholarError("Respons Semantic Scholar tidak valid.") from None
             return _search_page(payload)
 
+        retry_after = response.headers.get("Retry-After")
+        if status == 429:
+            delay = max(RATE_LIMIT_COOLDOWN, retry_delay(retry_after, attempt))
+            _defer_requests(delay)
+            logger.warning(
+                "[Semantic Scholar] http_status=429 retry=False cooldown_s=%.2f retry_after_present=%s",
+                delay, bool(retry_after),
+            )
+            raise SemanticScholarError("Batas laju Semantic Scholar tercapai.")
+
         if status not in RETRYABLE_STATUS:
             raise SemanticScholarError(f"Semantic Scholar mengembalikan HTTP {status}.")
 
-        retry_after = response.headers.get("Retry-After")
         delay = retry_delay(retry_after, attempt)
-        shared_cooldown = status == 429 or bool(retry_after)
+        shared_cooldown = bool(retry_after)
         if shared_cooldown:
             _defer_requests(delay)
         retry = delay <= MAX_WAIT and attempt + 1 < MAX_ATTEMPTS
@@ -196,5 +206,5 @@ def search_semantic_scholar(query, *, per_page, api_key, refresh=False):
         return [record for paper in papers if (record := _source_record(paper)) is not None]
 
     return cached_search(
-        "Semantic Scholar", query, (SEARCH_URL, FIELDS, limit, bool(api_key)), load, refresh=refresh,
+        "Semantic Scholar", query, (SEARCH_URL, FIELDS, limit, api_key), load, refresh=refresh,
     )
