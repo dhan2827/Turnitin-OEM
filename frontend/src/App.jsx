@@ -658,6 +658,7 @@ function App() {
       return
     }
     setAnalysisBusy(true)
+    setResult(null)
     setAnalysisProgress(0)
     setMessage('Dokumen sedang dianalisis. Proses ini dapat membutuhkan waktu.')
     let completed = false

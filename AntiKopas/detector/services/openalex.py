@@ -38,7 +38,7 @@ import requests
 from dotenv import load_dotenv
 from django.conf import settings
 
-from .academic_search_cache import cached_search, retry_delay
+from .academic_search_cache import bounded_search_sleep, cached_search, remaining_search_time, retry_delay
 
 
 # ============================================================
@@ -736,6 +736,7 @@ def search_literature(
     metadata_only=False,
     *,
     refresh=False,
+    deadline=None,
 ):
     """
     Mencari jurnal menggunakan OpenAlex.
@@ -763,24 +764,25 @@ def search_literature(
     if metadata_only and settings.configured:
         return cached_search(
             "OpenAlex", clean_query, (OPENALEX_URL, limit, OPENALEX_API_KEY),
-            lambda: _search_openalex(clean_query, limit, metadata_only), refresh=refresh,
+            lambda: _search_openalex(clean_query, limit, metadata_only, deadline=deadline), refresh=refresh,
         )
-    return _search_openalex(clean_query, limit, metadata_only)
+    return _search_openalex(clean_query, limit, metadata_only, deadline=deadline)
 
 
-def _search_openalex(query, limit, metadata_only):
+def _search_openalex(query, limit, metadata_only, *, deadline=None):
     params = {"search": query, "per_page": limit}
 
     if OPENALEX_API_KEY:
         params["api_key"] = OPENALEX_API_KEY
 
     for attempt in range(3):
+        timeout = min(20, remaining_search_time(deadline) / 2)
         started = time.monotonic()
         try:
             response = requests.get(
                 OPENALEX_URL,
                 params=params,
-                timeout=20,
+                timeout=timeout,
             )
             search_logger.info(
                 "[OpenAlex] attempt=%d/3 http_status=%d duration_ms=%.0f",
@@ -895,7 +897,7 @@ def _search_openalex(query, limit, metadata_only):
 
                 if not retry:
                     break
-                time.sleep(backoff)
+                bounded_search_sleep(backoff, deadline)
                 continue
 
             logger.error(
@@ -922,7 +924,7 @@ def _search_openalex(query, limit, metadata_only):
             )
 
             if retry:
-                time.sleep(backoff)
+                bounded_search_sleep(backoff, deadline)
 
         except (
             ValueError,

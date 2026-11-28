@@ -32,6 +32,7 @@ from .models import (
     SimilarityResult,
     SourceJournal,
 )
+from .services.academic_search_cache import AcademicSearchError
 from .services.history_cleanup import delete_analysis
 
 ALLOWED_DOCUMENT_EXTENSIONS = {".pdf", ".docx"}
@@ -184,7 +185,7 @@ def analysis_list(request):
                     if job.status == AnalysisJob.Status.FAILED
                     else job.progress_stage
                 ),
-                "similarity_index": float(job.similarity_index),
+                "similarity_index": float(job.similarity_index) if job.status == AnalysisJob.Status.COMPLETED else None,
                 "total_chunks": job.total_chunks,
                 "matched_chunks": job.matched_chunks,
                 "created_at": job.created_at,
@@ -193,7 +194,7 @@ def analysis_list(request):
                 "report_url": (
                     request.build_absolute_uri(
                         f"/api/reports/{os.path.basename(job.report.file.name)}/"
-                    ) if hasattr(job, "report") and job.report.file else None
+                    ) if job.status == AnalysisJob.Status.COMPLETED and hasattr(job, "report") and job.report.file else None
                 ),
             }
             for job in jobs
@@ -237,7 +238,8 @@ def analysis_detail(request, analysis_id):
         })
 
     chunks = []
-    for chunk in job.chunks.all():
+    saved_chunks = job.chunks.all() if job.status == AnalysisJob.Status.COMPLETED else ()
+    for chunk in saved_chunks:
         results = chunk.similarity_results.select_related("source").all()
         chunks.append({
             "index": chunk.chunk_index,
@@ -259,7 +261,7 @@ def analysis_detail(request, analysis_id):
         })
 
     report_url = None
-    if hasattr(job, "report") and job.report.file:
+    if job.status == AnalysisJob.Status.COMPLETED and hasattr(job, "report") and job.report.file:
         report_url = request.build_absolute_uri(
             f"/api/reports/{os.path.basename(job.report.file.name)}/"
         )
@@ -274,7 +276,7 @@ def analysis_detail(request, analysis_id):
         },
         "analysis": {
             "status": job.status,
-            "similarity_index": float(job.similarity_index),
+            "similarity_index": float(job.similarity_index) if job.status == AnalysisJob.Status.COMPLETED else None,
             "total_chunks": job.total_chunks,
             "matched_chunks": job.matched_chunks,
             "created_at": job.created_at,
@@ -291,8 +293,8 @@ def analysis_detail(request, analysis_id):
 def analysis_stats(request):
     jobs = AnalysisJob.objects.filter(document__uploaded_by=request.user).active()
     completed = jobs.filter(status=AnalysisJob.Status.COMPLETED)
-    total_chunks = sum(jobs.values_list("total_chunks", flat=True))
-    matched_chunks = sum(jobs.values_list("matched_chunks", flat=True))
+    total_chunks = sum(completed.values_list("total_chunks", flat=True))
+    matched_chunks = sum(completed.values_list("matched_chunks", flat=True))
     average_similarity = 0
     if completed.exists():
         average_similarity = sum(
@@ -408,8 +410,6 @@ def detect_similarity(request):
     # Import service berat hanya setelah input dasar valid.
     # Health check, startup, dan validasi request tidak perlu memuat
     # Torch/model AI terlebih dahulu.
-    from .services.document_parser import extract_text
-    from .services.report_generator import generate_report
 
     def update_analysis_progress(progress_data):
         """Simpan progress tanpa membiarkan kegagalannya membatalkan scan."""
@@ -481,6 +481,8 @@ def detect_similarity(request):
     # --------------------------------------
 
     try:
+        from .services.document_parser import extract_text
+
         text = extract_text(uploaded_file)
 
     except Exception as error:
@@ -516,6 +518,11 @@ def detect_similarity(request):
             snapshot_scope=request.user.pk,
             refresh_sources=refresh_sources,
         )
+
+    except AcademicSearchError as error:
+        message = "Pencarian sumber akademik gagal. Silakan coba lagi."
+        mark_analysis_failed(message, error)
+        return Response({"status": "error", "message": message}, status=503)
 
     except Exception as error:
         message = "Pemeriksaan tidak dapat diselesaikan. Silakan coba lagi."
@@ -563,20 +570,6 @@ def detect_similarity(request):
         "stage": "Menyimpan hasil pemeriksaan",
         "message": "Hasil perbandingan selesai dan sedang disimpan.",
     })
-    analysis_job.total_chunks = total_chunks
-    analysis_job.matched_chunks = matched_chunks
-    analysis_job.similarity_index = float(similarity_index or 0)
-    analysis_job.status = AnalysisJob.Status.PROCESSING
-    analysis_job.completed_at = None
-
-    analysis_job.save(update_fields=[
-        "total_chunks",
-        "matched_chunks",
-        "similarity_index",
-        "status",
-        "completed_at",
-    ])
-
     source_cache = {}
     for index, chunk_data in enumerate(document_results):
         chunk_text = str(chunk_data.get("text", ""))
@@ -691,11 +684,6 @@ def detect_similarity(request):
         "reports"
     )
 
-    os.makedirs(
-        report_directory,
-        exist_ok=True
-    )
-
     # --------------------------------------
     # I. NAMA FILE REPORT
     # --------------------------------------
@@ -724,6 +712,9 @@ def detect_similarity(request):
     })
 
     try:
+        from .services.report_generator import generate_report
+
+        os.makedirs(report_directory, exist_ok=True)
         generate_report(
 
             output_path=report_path,
@@ -779,6 +770,10 @@ def detect_similarity(request):
         )
 
     except Exception as error:
+        try:
+            Path(report_path).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("report_cleanup_failed job=%s", analysis_job.pk)
         message = "Laporan PDF tidak dapat dibuat. Silakan coba lagi."
         mark_analysis_failed(message, error)
         return Response({"status": "error", "message": message}, status=500)
@@ -790,18 +785,28 @@ def detect_similarity(request):
                 defaults={"file": File(report_file, name=report_filename)},
             )
     except Exception as error:
+        try:
+            Path(report_path).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("report_cleanup_failed job=%s", analysis_job.pk)
         message = "Laporan PDF tidak dapat disimpan. Silakan coba lagi."
         mark_analysis_failed(message, error)
         return Response({"status": "error", "message": message}, status=500)
 
     # Analisis dinyatakan selesai setelah laporan PDF tersimpan.
     # Waktu ini akan menjadi acuan masa simpan dokumen 2 jam.
+    analysis_job.total_chunks = total_chunks
+    analysis_job.matched_chunks = matched_chunks
+    analysis_job.similarity_index = float(similarity_index or 0)
     analysis_job.status = AnalysisJob.Status.COMPLETED
     analysis_job.completed_at = timezone.now()
     analysis_job.progress_percent = 100
     analysis_job.progress_stage = "Pemeriksaan selesai"
 
     analysis_job.save(update_fields=[
+        "total_chunks",
+        "matched_chunks",
+        "similarity_index",
         "status",
         "completed_at",
         "progress_percent",
@@ -920,6 +925,8 @@ def expired_response():
 
 
 def report_response(report_record):
+    if report_record.analysis.status != AnalysisJob.Status.COMPLETED:
+        return Response({"message": "Report tidak ditemukan"}, status=404)
     if report_record.analysis.is_expired:
         return expired_response()
 

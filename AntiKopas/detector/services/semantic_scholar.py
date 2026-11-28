@@ -3,13 +3,17 @@
 import logging
 import os
 import re
-import time
 import sqlite3
+import time
+from random import uniform
 from urllib.parse import quote
 
 import requests
+from django.conf import settings
 
-from .academic_search_cache import cached_search, retry_delay, search_cache_key
+from .academic_search_cache import (
+    bounded_search_sleep, cached_search, remaining_search_time, retry_delay, search_cache_key,
+)
 from .shared_rate_limit import update_slot
 from .openalex import clean_search_query
 
@@ -20,7 +24,6 @@ SEARCH_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
 FIELDS = "paperId,title,authors,abstract,year,externalIds,isOpenAccess,openAccessPdf"
 TIMEOUT = (3.05, 8)
 MAX_ATTEMPTS = 3
-REQUEST_INTERVAL = 1.0
 MAX_WAIT = 5.0
 RATE_LIMIT_COOLDOWN = 30.0
 RETRYABLE_STATUS = {500, 502, 503, 504}
@@ -29,30 +32,40 @@ class SemanticScholarError(RuntimeError):
     pass
 
 
+class SemanticScholarRateLimit(SemanticScholarError):
+    pass
+
+
+def provider_enabled():
+    return os.getenv("SEMANTIC_SCHOLAR_ENABLED", "").strip().casefold() in {"1", "true", "yes", "on"}
+
+
 def configured_api_key():
-    enabled = os.getenv("SEMANTIC_SCHOLAR_ENABLED", "").strip().casefold()
-    if enabled in {"1", "true", "yes", "on"}:
+    if provider_enabled():
         return os.getenv("SEMANTIC_SCHOLAR_API_KEY", "").strip()
     return ""
 
 
 def _coordinate(key, *, cooldown=None):
     try:
-        return update_slot(key, REQUEST_INTERVAL, cooldown=cooldown)
+        return update_slot(key, settings.SEMANTIC_SCHOLAR_REQUEST_INTERVAL_SECONDS, cooldown=cooldown)
     except (OSError, sqlite3.Error, ValueError) as error:
         logger.warning("[Semantic Scholar] coordinator_unavailable exception=%s", type(error).__name__)
         raise SemanticScholarError("Pencarian sumber sementara tidak tersedia.") from None
 
 
-def _wait_for_request_slot(key):
-    deadline = time.monotonic() + MAX_WAIT
+def _wait_for_request_slot(key, *, deadline=None, wait_for_cooldown=False):
+    slot_deadline = time.monotonic() + MAX_WAIT
+    if not wait_for_cooldown:
+        deadline = min(deadline, slot_deadline) if deadline is not None else slot_deadline
     while True:
+        remaining_search_time(deadline)
         delay = _coordinate(key)
         if not delay:
             return
-        if time.monotonic() + delay > deadline:
+        if delay >= remaining_search_time(deadline):
             logger.warning("[Semantic Scholar] request_skipped reason=rate_limit wait_s=%.2f", delay)
-            raise SemanticScholarError("Batas laju Semantic Scholar tercapai.")
+            raise SemanticScholarRateLimit("Batas laju Semantic Scholar tercapai.")
         time.sleep(delay)
 
 
@@ -77,17 +90,19 @@ def _search_page(payload):
     raise SemanticScholarError("Respons Semantic Scholar tidak valid.")
 
 
-def _search(query, limit, api_key):
+def _search(query, limit, api_key, *, deadline=None, wait_for_cooldown=False):
     key = search_cache_key("semantic-scholar-rate", api_key)
     for attempt in range(MAX_ATTEMPTS):
-        _wait_for_request_slot(key)
+        _wait_for_request_slot(key, deadline=deadline, wait_for_cooldown=wait_for_cooldown and attempt == 0)
+        remaining = remaining_search_time(deadline)
+        scale = min(1.0, remaining / sum(TIMEOUT))
         started = time.monotonic()
         try:
             response = requests.get(
                 SEARCH_URL,
                 params={"query": query, "limit": limit, "fields": FIELDS},
                 headers={"x-api-key": api_key},
-                timeout=TIMEOUT,
+                timeout=tuple(value * scale for value in TIMEOUT),
                 allow_redirects=False,
             )
         except requests.RequestException as error:
@@ -100,7 +115,7 @@ def _search(query, limit, api_key):
             )
             if not retry:
                 raise SemanticScholarError("Permintaan Semantic Scholar gagal.") from None
-            time.sleep(backoff)
+            bounded_search_sleep(backoff, deadline)
             continue
 
         status = response.status_code
@@ -119,13 +134,13 @@ def _search(query, limit, api_key):
 
         retry_after = response.headers.get("Retry-After")
         if status == 429:
-            delay = max(RATE_LIMIT_COOLDOWN, retry_delay(retry_after, attempt))
+            delay = max(RATE_LIMIT_COOLDOWN, retry_delay(retry_after, attempt)) + uniform(0, 0.25)
             _coordinate(key, cooldown=delay)
             logger.warning(
                 "[Semantic Scholar] http_status=429 retry=False cooldown_s=%.2f retry_after_present=%s",
                 delay, bool(retry_after),
             )
-            raise SemanticScholarError("Batas laju Semantic Scholar tercapai.")
+            raise SemanticScholarRateLimit("Batas laju Semantic Scholar tercapai.")
 
         if status not in RETRYABLE_STATUS:
             raise SemanticScholarError(f"Semantic Scholar mengembalikan HTTP {status}.")
@@ -142,7 +157,7 @@ def _search(query, limit, api_key):
         if not retry:
             break
         if not shared_cooldown:
-            time.sleep(delay)
+            bounded_search_sleep(delay, deadline)
 
     raise SemanticScholarError("Semantic Scholar tidak tersedia setelah percobaan pencarian.")
 
@@ -188,14 +203,14 @@ def _source_record(paper):
     }
 
 
-def search_semantic_scholar(query, *, per_page, api_key, refresh=False):
+def search_semantic_scholar(query, *, per_page, api_key, refresh=False, deadline=None, wait_for_cooldown=False):
     query = clean_search_query(query)[:500].strip()
     if len(query) < 5:
         return []
     limit = max(1, min(per_page, 100))
 
     def load():
-        papers = _search(query, limit, api_key)
+        papers = _search(query, limit, api_key, deadline=deadline, wait_for_cooldown=wait_for_cooldown)
         return [record for paper in papers if (record := _source_record(paper)) is not None]
 
     return cached_search(

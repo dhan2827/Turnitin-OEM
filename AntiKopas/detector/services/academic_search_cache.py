@@ -58,3 +58,22 @@ def retry_delay(retry_after, attempt):
             except (ValueError, OverflowError, TypeError, OSError):
                 pass
     return minimum + uniform(0.0, 0.25)
+
+
+class AcademicSearchError(RuntimeError):
+    """The search could not produce a complete set of responses."""
+
+
+def remaining_search_time(deadline):
+    if deadline is None:
+        return float("inf")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise AcademicSearchError("Academic search budget exhausted.")
+    return remaining
+
+
+def bounded_search_sleep(delay, deadline):
+    if delay >= remaining_search_time(deadline):
+        raise AcademicSearchError("Academic search budget exhausted.")
+    time.sleep(delay)

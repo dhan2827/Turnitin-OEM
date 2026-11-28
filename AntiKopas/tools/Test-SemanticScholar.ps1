@@ -1,13 +1,16 @@
 # Windows PowerShell 5.1 or PowerShell 7+. No Django or model imports.
 [CmdletBinding()]
 param(
-    [string]$DotEnvPath = (Join-Path (Split-Path -Parent $PSScriptRoot) '.env'),
+    [string]$DotEnvPath,
     [ValidateRange(2, 30)][int]$IntervalSeconds = 2,
     [ValidateRange(2, 3)][int]$SequentialRequests = 2,
     [switch]$SingleOnly
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $PSBoundParameters.ContainsKey('DotEnvPath')) {
+    $DotEnvPath = Join-Path (Split-Path -Parent $PSScriptRoot) '.env'
+}
 $key = [Environment]::GetEnvironmentVariable('SEMANTIC_SCHOLAR_API_KEY')
 $keySource = 'process environment'
 if ($null -eq $key -and (Test-Path -LiteralPath $DotEnvPath -PathType Leaf)) {

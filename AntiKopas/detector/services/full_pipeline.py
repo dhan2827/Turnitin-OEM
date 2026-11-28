@@ -20,7 +20,7 @@ from sentence_transformers import (
     util,
 )
 
-from .academic_search_cache import search_cache_key
+from .academic_search_cache import AcademicSearchError, search_cache_key
 from .candidate_snapshot_store import read_candidate_snapshot, write_candidate_snapshot
 from .cloudflare_embeddings import CloudflareBGEEmbedding
 
@@ -37,7 +37,9 @@ from .semantic_scholar import (
     FIELDS as SEMANTIC_SCHOLAR_FIELDS,
     SEARCH_URL as SEMANTIC_SCHOLAR_URL,
     SemanticScholarError,
+    SemanticScholarRateLimit,
     configured_api_key,
+    provider_enabled,
     search_semantic_scholar,
 )
 
@@ -856,10 +858,13 @@ def collect_sources(
         for provider in ("openalex", "semantic_scholar")
     }
     semantic_scholar_key = configured_api_key()
+    if provider_enabled() and not semantic_scholar_key:
+        logger.warning("[Semantic Scholar] missing_api_key")
+        raise AcademicSearchError("Pencarian sumber akademik gagal.")
     openalex_results = []
-    semantic_scholar_results = []
-    openalex_available = True
-    search_succeeded = False
+    semantic_results_by_query = {}
+    deferred_queries = []
+    rate_limited = False
 
     queries = [
         query for query in create_search_queries(document_title, chunks)
@@ -894,49 +899,54 @@ def collect_sources(
         "Menelusuri referensi ilmiah yang relevan.",
     )
 
+    deadline = time.monotonic() + settings.ACADEMIC_SEARCH_BUDGET_SECONDS
+
+    def search_semantic_query(query, *, wait_for_cooldown=False):
+        return search_semantic_scholar(
+            query, per_page=SOURCES_PER_PROVIDER, api_key=semantic_scholar_key,
+            refresh=refresh_sources, deadline=deadline, wait_for_cooldown=wait_for_cooldown,
+        )
+
     for query_index, query in enumerate(queries, start=1):
-        if openalex_available:
-            provider_stats["openalex"]["queries"] += 1
-            try:
-                openalex_results.extend(search_literature(
-                    query,
-                    per_page=SOURCES_PER_PROVIDER,
-                    metadata_only=True,
-                    refresh=refresh_sources,
-                ) or [])
-                search_succeeded = True
-            except (RuntimeError, RequestException):
-                provider_stats["openalex"]["query_failures"] += 1
-                openalex_available = False
-                logger.warning("OpenAlex tidak tersedia untuk pencarian ini.")
+        provider_stats["openalex"]["queries"] += 1
+        try:
+            openalex_results.extend(search_literature(
+                query, per_page=SOURCES_PER_PROVIDER, metadata_only=True,
+                refresh=refresh_sources, deadline=deadline,
+            ))
+        except (RuntimeError, RequestException):
+            provider_stats["openalex"]["query_failures"] += 1
+            logger.warning("OpenAlex tidak tersedia untuk pencarian ini.")
+            break
 
         if semantic_scholar_key:
             provider_stats["semantic_scholar"]["queries"] += 1
-            try:
-                semantic_scholar_results.extend(search_semantic_scholar(
-                    query,
-                    per_page=SOURCES_PER_PROVIDER,
-                    api_key=semantic_scholar_key,
-                    refresh=refresh_sources,
-                ))
-                search_succeeded = True
-            except SemanticScholarError as error:
-                provider_stats["semantic_scholar"]["query_failures"] += 1
-                logger.warning(
-                    "[Semantic Scholar] query_failed index=%d/%d exception=%s",
-                    query_index, total_queries, type(error).__name__,
-                )
+            if rate_limited:
+                deferred_queries.append((query_index, query))
+            else:
+                try:
+                    semantic_results_by_query[query_index] = search_semantic_query(query)
+                except SemanticScholarRateLimit:
+                    rate_limited = True
+                    deferred_queries.append((query_index, query))
+                except (SemanticScholarError, AcademicSearchError) as error:
+                    provider_stats["semantic_scholar"]["query_failures"] += 1
+                    logger.warning(
+                        "[Semantic Scholar] query_failed index=%d/%d exception=%s",
+                        query_index, total_queries, type(error).__name__,
+                    )
+                    break
 
         query_fraction = query_index / total_queries
         report_pipeline_progress(
             progress_callback,
             16 + (11 * query_fraction),
             "Mencari sumber akademik",
-            f"Pencarian {query_index} dari {total_queries} selesai.",
+            "Menelusuri referensi ilmiah yang relevan.",
         )
 
-    partial = any(counts["query_failures"] for counts in provider_stats.values())
-    if partial and snapshot_key:
+    failed = any(counts["query_failures"] for counts in provider_stats.values())
+    if (failed or deferred_queries) and snapshot_key:
         saved = read_candidate_snapshot(snapshot_key)
         if saved and saved.can_fallback():
             saved.stats["snapshot_status"] = "stale_on_error"
@@ -948,6 +958,25 @@ def collect_sources(
                 progress_callback, 27, "Mencari sumber akademik", "Menggunakan sumber tersimpan.",
             )
             return saved.sources, saved.stats
+
+    if failed:
+        raise AcademicSearchError("Pencarian sumber akademik gagal.")
+
+    # Resume only pending queries. A second 429 (or a renewed shared cooldown)
+    # aborts this scan instead of scheduling another recovery.
+    for index, (query_index, query) in enumerate(deferred_queries):
+        try:
+            semantic_results_by_query[query_index] = search_semantic_query(
+                query, wait_for_cooldown=index == 0,
+            )
+        except (SemanticScholarError, AcademicSearchError) as error:
+            logger.warning("[Semantic Scholar] recovery_failed exception=%s", type(error).__name__)
+            raise AcademicSearchError("Pencarian sumber akademik gagal.") from error
+
+    semantic_scholar_results = [
+        item for query_index in sorted(semantic_results_by_query)
+        for item in semantic_results_by_query[query_index]
+    ]
 
     # Keep OpenAlex metadata when the same work appears in both providers.
     results = [
@@ -1063,18 +1092,12 @@ def collect_sources(
         },
     )
 
-    if queries and not search_succeeded:
-        raise RuntimeError("Pencarian sumber akademik gagal: penyedia yang aktif tidak tersedia.")
-
     result_stats = {
-        **stats, "providers": provider_stats, "search_partial": partial, "snapshot_status": snapshot_status,
+        **stats, "providers": provider_stats, "search_partial": False, "snapshot_status": snapshot_status,
     }
     if snapshot_key:
-        if partial:
-            result_stats["snapshot_status"] = "partial"
-        else:
-            write_candidate_snapshot(snapshot_key, sources, result_stats)
-    logger.info("[Sumber akademik] snapshot=%s partial=%s", result_stats["snapshot_status"], partial)
+        write_candidate_snapshot(snapshot_key, sources, result_stats)
+
     return sources, result_stats
 
 
