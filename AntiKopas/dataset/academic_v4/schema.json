@@ -1,0 +1,27 @@
+{
+  "version": "academic-v4-pilot-1",
+  "sampling_quota": {
+    "exact_copy": 15,
+    "near_copy": 15,
+    "paraphrase_high_overlap": 30,
+    "paraphrase_low_overlap": 30,
+    "same_topic_different_claim": 20,
+    "contradiction_negation": 15,
+    "different_number_result": 10,
+    "different_population_object": 10,
+    "different_effect_direction": 10,
+    "generic_academic": 15,
+    "unrelated": 10
+  },
+  "sources": ["source_id", "work_id", "title", "authors", "year", "language", "publisher", "doi", "article_url", "version", "content_sha256", "license", "license_url", "evidence_url", "evidence_excerpt", "verified_by", "verified_at"],
+  "pairs": ["pair_id", "sampling_category", "source_a", "source_b", "claim_family_a", "claim_family_b", "locator_a", "locator_b", "text_a", "text_b"],
+  "annotation_fields": {
+    "substantive_similarity": ["match", "nonmatch", "uncertain"],
+    "citation_a": ["explicit", "absent", "unclear"],
+    "citation_b": ["explicit", "absent", "unclear"],
+    "evidence_eligibility": ["eligible", "ineligible", "uncertain"]
+  },
+  "blind_fields": ["pair_id", "text_a", "text_b"],
+  "notes": ["secondary_categories", "notes"],
+  "splits": ["train", "dev", "calibration", "holdout"]
+}
