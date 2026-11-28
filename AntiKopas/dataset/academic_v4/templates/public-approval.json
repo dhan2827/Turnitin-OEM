@@ -1,0 +1,22 @@
+{
+  "reviewer": "",
+  "authorizes_experiment": false,
+  "datasets": {
+    "id_paraphrase": {
+      "source_url": "",
+      "revision": "",
+      "license": "",
+      "license_evidence_url": "",
+      "original_data_rights_reviewed": false,
+      "input_sha256": {}
+    },
+    "indonli": {
+      "source_url": "",
+      "revision": "",
+      "license": "",
+      "license_evidence_url": "",
+      "original_data_rights_reviewed": false,
+      "input_sha256": {}
+    }
+  }
+}

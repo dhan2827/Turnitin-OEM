@@ -64,7 +64,12 @@ def memory(torch):
 
 
 def training_plan(args):
-    release, records = training_release(args.dataset, mvp=getattr(args, "mvp", False))
+    release, records = training_release(args.dataset, mvp=getattr(args, "mvp", False),
+                                        **({"public": True} if getattr(args, "public", False) else {}))
+    if release["phase"] == "public" and (
+        args.mode, args.length, args.microbatch, args.accumulation, args.learning_rate, args.epochs, args.seed, args.fp32
+    ) != ("minilm", 128, 1, 8, 2e-5, 3, 42, False):
+        raise ValueError("Public MiniLM recipe requires FP16, 128 tokens, batch 1, accumulation 8 and three epochs")
     if release["phase"] == "mvp" and args.mode != "minilm":
         raise ValueError("The MVP path supports MiniLM only")
     approval = approve_base(args.base, args.base_approval)
@@ -186,7 +191,9 @@ def main():
         except (OSError, ValueError) as error:
             parser.error(str(error))
         return
-    parser.add_argument("--mvp", action="store_true")
+    contract = parser.add_mutually_exclusive_group()
+    contract.add_argument("--mvp", action="store_true")
+    contract.add_argument("--public", action="store_true")
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--base-approval", type=Path, required=True)

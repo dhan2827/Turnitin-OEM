@@ -219,7 +219,8 @@ def score_all(folder, info, base, calibration, holdout, device):
 
 
 def evaluate(args):
-    release, records = training_release(args.dataset, mvp=args.mvp)
+    release, records = training_release(args.dataset, mvp=args.mvp,
+                                        **({"public": True} if getattr(args, "public", False) else {}))
     calibration, holdout = records["calibration"], records["holdout"]
     entries = [(args.v1, True, None)] if args.v1 else []
     entries.extend((folder, False, args.indobert_base) for folder in (args.candidate or ()))
@@ -249,7 +250,7 @@ def evaluate(args):
         reports.append(package)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     comparison = None
-    if args.mvp:
+    if args.mvp or getattr(args, "public", False):
         v1 = next((row for row in reports if row["mode"] == "legacy-v1"), None)
         new = next((row for row in reports if row["mode"] == "minilm"), None)
         if v1 and new:
@@ -260,6 +261,9 @@ def evaluate(args):
     output = {"models": reports}
     if args.mvp:
         output["mvp_comparison_delta_vs_recalibrated_v1"] = comparison
+    elif getattr(args, "public", False):
+        output["public_comparison_delta_vs_recalibrated_v1"] = comparison
+        output["benchmark_scope"] = "public_indonesian_pairs_not_academic_validation"
     write_json(args.out, output)
     print(json.dumps({"models": [entry["mode"] for entry in reports], "report": str(args.out)}))
 
@@ -298,7 +302,9 @@ def main():
     for command in (run, check):
         command.add_argument("--dataset", type=Path, required=True)
         command.add_argument("--indobert-base", type=Path)
-    run.add_argument("--mvp", action="store_true")
+    contract = run.add_mutually_exclusive_group()
+    contract.add_argument("--mvp", action="store_true")
+    contract.add_argument("--public", action="store_true")
     run.add_argument("--v1", type=Path)
     run.add_argument("--candidate", type=Path, action="append")
     run.add_argument("--device", choices=("cpu", "cuda"), default="cpu")

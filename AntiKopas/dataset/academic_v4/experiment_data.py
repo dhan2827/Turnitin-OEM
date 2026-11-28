@@ -101,7 +101,15 @@ def load_release(folder):
     return manifest, records
 
 
-def training_release(folder, *, mvp=False):
+def training_release(folder, *, mvp=False, public=False):
+    if mvp and public:
+        raise ValueError("Select exactly one experiment contract")
+    if public:
+        from public_data import validated
+        manifest, records = validated(folder)
+        if read_json(folder / "public-release.json") != manifest:
+            raise ValueError("Public dataset release changed since validation")
+        return manifest, records
     if mvp:
         from mvp_data import assemble
         manifest, records = assemble(folder)
