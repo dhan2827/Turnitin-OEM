@@ -21,6 +21,7 @@ from sentence_transformers import (
 )
 
 from .academic_search_cache import AcademicSearchError, search_cache_key
+from .academic_providers import AcademicProviderManager
 from .candidate_snapshot_store import read_candidate_snapshot, write_candidate_snapshot
 from .cloudflare_embeddings import CloudflareBGEEmbedding
 
@@ -850,21 +851,24 @@ def collect_sources(
     seen_ids = set()
 
     stats = Counter(before_deduplication=0)
+    providers = AcademicProviderManager().active
     provider_stats = {
         provider: dict.fromkeys((
             "queries", "query_failures", "fetched", "before_deduplication", "after_deduplication",
             "ranked", "fulltext_attempted", "fulltext_used", "matched_before_citations",
         ), 0)
-        for provider in ("openalex", "semantic_scholar")
+        for provider in ("openalex", "semantic_scholar", *(provider.name for provider in providers))
     }
     semantic_scholar_key = configured_api_key()
     if provider_enabled() and not semantic_scholar_key:
         logger.warning("[Semantic Scholar] missing_api_key")
         raise AcademicSearchError("Pencarian sumber akademik gagal.")
     openalex_results = []
+    additional_results = {provider.name: [] for provider in providers}
     semantic_results_by_query = {}
     deferred_queries = []
     rate_limited = False
+    additional_failed = False
 
     queries = [
         query for query in create_search_queries(document_title, chunks)
@@ -879,6 +883,7 @@ def collect_sources(
             (OPENALEX_URL, OPENALEX_API_KEY),
             (SEMANTIC_SCHOLAR_URL, SEMANTIC_SCHOLAR_FIELDS, semantic_scholar_key),
             (SOURCES_PER_PROVIDER, REQUIRE_DOI, MAX_CANDIDATES, MAX_FULLTEXT_PDF_ATTEMPTS),
+            *(provider.identity for provider in providers),
         )
         if not refresh_sources:
             saved = read_candidate_snapshot(snapshot_key)
@@ -937,6 +942,21 @@ def collect_sources(
                     )
                     break
 
+        for provider in providers:
+            counts = provider_stats[provider.name]
+            counts["queries"] += 1
+            try:
+                additional_results[provider.name].extend(provider.search(
+                    clean_search_query(query), limit=SOURCES_PER_PROVIDER, refresh=refresh_sources, deadline=deadline,
+                ))
+            except AcademicSearchError as error:
+                counts["query_failures"] += 1
+                logger.warning("provider=%s query_failed exception=%s", provider.name, type(error).__name__)
+                additional_failed = True
+                break
+        if additional_failed:
+            break
+
         query_fraction = query_index / total_queries
         report_pipeline_progress(
             progress_callback,
@@ -978,18 +998,15 @@ def collect_sources(
         for item in semantic_results_by_query[query_index]
     ]
 
-    # Keep OpenAlex metadata when the same work appears in both providers.
-    results = [
-        (provider, item)
-        for provider, items in (
-            ("openalex", openalex_results), ("semantic_scholar", semantic_scholar_results)
-        )
-        for item in items
-    ]
+    # Keep OpenAlex metadata when the same work appears in multiple providers.
+    provider_results = {
+        "openalex": openalex_results, "semantic_scholar": semantic_scholar_results, **additional_results,
+    }
+    results = [(provider, item) for provider, items in provider_results.items() for item in items]
     stats["openalex_fetched"] = len(openalex_results)
     stats["semantic_scholar_fetched"] = len(semantic_scholar_results)
-    provider_stats["openalex"]["fetched"] = len(openalex_results)
-    provider_stats["semantic_scholar"]["fetched"] = len(semantic_scholar_results)
+    for provider, items in provider_results.items():
+        provider_stats[provider]["fetched"] = len(items)
     stats["fetched"] = len(results)
     for provider, item in results:
         if not isinstance(item, dict):

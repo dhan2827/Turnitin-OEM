@@ -1105,9 +1105,11 @@ function App() {
                       </span>
                     </div>
 
-                    <b className={`history-score${Number(item.similarity_index) < 20 ? ' history-score-clean' : ''}`}>
-                      {Number(item.similarity_index).toFixed(2)}%
-                    </b>
+                    {item.status === 'completed' ? (
+                      <b className={`history-score${Number(item.similarity_index) < 20 ? ' history-score-clean' : ''}`}>
+                        {Number(item.similarity_index).toFixed(2)}%
+                      </b>
+                    ) : <span aria-label="Skor tidak tersedia">—</span>}
 
                     <div className="history-actions">
                       {item.report_url && (
