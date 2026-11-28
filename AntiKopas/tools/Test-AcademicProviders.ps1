@@ -3,10 +3,11 @@
 param(
     [ValidateSet('OpenAlex', 'OpenAIRE', 'DOAJ', 'Crossref', 'CORE', 'All')]
     [string]$Provider = 'OpenAlex',
-    [string]$Python = 'python'
+    [string]$Python = 'python',
+    [string]$Query = 'pendidikan Indonesia'
 )
 
 $ErrorActionPreference = 'Stop'
 $script = Join-Path $PSScriptRoot 'benchmark_academic_providers.py'
-& $Python $script --provider $Provider.ToLowerInvariant()
+& $Python $script --provider $Provider.ToLowerInvariant() "--query=$Query"
 exit $LASTEXITCODE

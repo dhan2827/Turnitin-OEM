@@ -132,3 +132,105 @@ class AcademicProviderTests(SimpleTestCase):
             self.assertEqual(stats["snapshot_status"], "stale_on_error")
             with patch.dict(os.environ, {"CROSSREF_ENABLED": "true"}), self.assertRaises(AcademicSearchError):
                 full_pipeline.collect_sources("Dokumen pendidikan", [], "", **args)
+
+    def test_openaire_v4_request_uses_hyphenated_path_and_snake_case_pagination(self):
+        with patch.object(adapters, "update_slot", return_value=0), patch.object(
+            adapters.requests, "get", return_value=reply(200, {"results": []}),
+        ) as get:
+            result = self.providers["openaire"].search(
+                "pendidikan Indonesia", limit=10, refresh=True, deadline=time.monotonic() + 10,
+            )
+        self.assertEqual(result, [])
+        get.assert_called_once()
+        self.assertEqual(get.call_args.args, ("https://api.openaire.eu/graph/v4/research-products",))
+        self.assertEqual(get.call_args.kwargs["params"], {"search": "pendidikan Indonesia", "page_size": 10})
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+
+    def test_core_uses_trailing_slash_and_never_replays_bearer_to_redirect(self):
+        provider = replace(self.providers["core"], credential="synthetic-bearer")
+        with patch.object(adapters, "update_slot", return_value=0), patch.object(
+            adapters.requests, "get", return_value=reply(301, headers={
+                "Location": "https://example.org/redirect",
+            }),
+        ) as get, self.assertRaises(AcademicSearchError):
+            provider.search("pendidikan Indonesia", limit=10, refresh=True, deadline=time.monotonic() + 10)
+        get.assert_called_once()
+        self.assertEqual(get.call_args.args, ("https://api.core.ac.uk/v3/search/works/",))
+        self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer synthetic-bearer")
+        self.assertEqual(get.call_args.kwargs["params"], {"q": "pendidikan Indonesia", "limit": 10})
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+
+    def test_benchmark_only_prints_safe_allow_and_location(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from tools.benchmark_academic_providers import measure
+
+        cases = (
+            ("openaire", 405, {"Allow": "GET, OPTIONS, synthetic-secret"}, "Allow: GET, OPTIONS"),
+            ("core", 301, {"Location": "/v3/search/works/?key=synthetic-secret#private"},
+             "Location: https://api.core.ac.uk/v3/search/works/"),
+            ("core", 301, {"Location": "https://api.core.ac.uk@elsewhere.example/synthetic-secret"},
+             "Location: [suppressed]"),
+        )
+        for name, status, headers, expected in cases:
+            with self.subTest(name=name, headers=headers), patch.object(
+                adapters.requests, "get", return_value=reply(status, headers=headers),
+            ) as get, redirect_stdout(StringIO()) as output:
+                provider = self.providers[name]
+                self.assertIsNone(measure(name, *provider.request("pendidikan", 10), provider.records))
+                get.assert_called_once()
+                self.assertFalse(get.call_args.kwargs["allow_redirects"])
+                self.assertIn(expected, output.getvalue())
+                self.assertNotIn("synthetic-secret", output.getvalue())
+                self.assertNotIn("elsewhere.example", output.getvalue())
+
+    def test_doaj_keyword_query_is_literal_and_avoids_exact_phrase(self):
+        from urllib.parse import unquote
+
+        url, params, _ = self.providers["doaj"].request(
+            'Pendidikan dan sekolah") OR *:* / penelitian%2F Jawa', 25,
+        )
+        expression = unquote(url.rsplit("/", 1)[1])
+        terms = '"pendidikan" OR "sekolah" OR "penelitian" OR "jawa"'
+        self.assertEqual(expression, f"title:({terms}) OR bibjson.abstract:({terms})")
+        self.assertEqual(params, {"pageSize": 25})
+
+    def test_doaj_old_empty_cache_does_not_mask_new_results(self):
+        from .services.academic_search_cache import search_cache_key
+
+        provider = self.providers["doaj"]
+        query = "pendidikan sekolah"
+        legacy_identity = (*provider.identity[:-1], 1)
+        cache.set(search_cache_key("search-v4", "doaj", query, (legacy_identity, 25)), [], 60)
+        with patch.object(adapters, "update_slot", return_value=0), patch.object(
+            adapters.requests, "get", return_value=reply(200, {"results": [doaj_item()]}),
+        ) as get:
+            records = provider.search(query, limit=25, refresh=False, deadline=time.monotonic() + 10)
+            self.assertEqual(len(records), 1)
+            get.assert_called_once()
+
+    @patch.dict(os.environ, {"DOAJ_ENABLED": "true"}, clear=True)
+    def test_doaj_old_snapshot_is_not_used_and_result_log_contains_only_counts(self):
+        identity = adapters.Provider.identity.fget
+
+        def legacy_identity(provider):
+            return (*identity(provider)[:-1], 1)
+
+        query = "Contoh pendidikan privat"
+        with TemporaryDirectory() as directory, override_settings(
+            ACADEMIC_CANDIDATE_SNAPSHOT_PATH=Path(directory) / "snapshots.sqlite3",
+        ), patch.object(full_pipeline, "search_literature", return_value=[]), patch.object(
+            adapters.Provider, "search", return_value=[adapters.normalize_doaj(doaj_item())],
+        ) as search:
+            args = {"document_hash": "test-hash", "snapshot_scope": 14}
+            with patch.object(adapters.Provider, "identity", property(legacy_identity)), self.assertLogs(
+                "detector.academic_search", level="INFO",
+            ) as logs:
+                full_pipeline.collect_sources(query, [], "", **args)
+            output = "\n".join(logs.output)
+            self.assertIn("provider=doaj query_index=1 candidates=1", output)
+            self.assertNotIn(query, output)
+            search.side_effect = AcademicSearchError("provider unavailable")
+            with self.assertRaises(AcademicSearchError):
+                full_pipeline.collect_sources(query, [], "", **args)

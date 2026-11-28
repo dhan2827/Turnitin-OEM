@@ -5,6 +5,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 from dotenv import load_dotenv
@@ -15,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env")
 
 from detector.services.academic_providers import AcademicProviderManager, doi_url  # noqa: E402
-from detector.services.openalex import OPENALEX_API_KEY, OPENALEX_URL, build_source_record  # noqa: E402
+from detector.services.openalex import OPENALEX_API_KEY, OPENALEX_URL, build_source_record, clean_search_query  # noqa: E402
 
 QUERY = "pendidikan Indonesia"
 LIMIT = 10
@@ -24,6 +25,33 @@ LIMIT = 10
 def keys(record):
     title = unicodedata.normalize("NFKC", (record["title"] or "")).casefold()
     return doi_url(record.get("doi")), " ".join(re.findall(r"\w+", title))
+
+
+HTTP_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"}
+DIAGNOSTIC_TARGETS = {
+    "openaire": ("api.openaire.eu", {"/graph/v4/research-products", "/graph/v4/research-products/"}),
+    "core": ("api.core.ac.uk", {"/v3/search/works", "/v3/search/works/"}),
+}
+
+
+def diagnostic_headers(provider, headers):
+    host, paths = DIAGNOSTIC_TARGETS[provider]
+    allow = headers.get("Allow")
+    if allow is not None:
+        methods = sorted({token.strip().upper() for token in allow.split(",")} & HTTP_METHODS)
+        print(f"  Allow: {', '.join(methods) or '[suppressed]'}")
+    location = headers.get("Location")
+    if location is not None:
+        try:
+            parsed = urlsplit(location)
+            trusted = (
+                (parsed.scheme == "https" and parsed.netloc.lower() == host)
+                or (not parsed.scheme and not parsed.netloc and location.startswith("/") and not location.startswith("//"))
+            )
+            safe = f"https://{host}{parsed.path}" if trusted and parsed.path in paths else "[suppressed]"
+        except ValueError:
+            safe = "[suppressed]"
+        print(f"  Location: {safe}")
 
 
 def measure(name, url, params, headers, parse):
@@ -38,6 +66,8 @@ def measure(name, url, params, headers, parse):
         return None
     print(f"{name}: HTTP {response.status_code}, {time.monotonic() - started:.2f}s")
     if response.status_code != 200:
+        if name in DIAGNOSTIC_TARGETS:
+            diagnostic_headers(name, response.headers)
         if response.status_code in (429, 503):
             from detector.services.academic_search_cache import retry_delay
             minimum = max(30, retry_delay(response.headers.get("Retry-After"), 0))
@@ -97,8 +127,14 @@ def main():
     providers = {provider.name: provider for provider in AcademicProviderManager().providers}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", required=True, choices=["openalex", *providers, "all"])
+    parser.add_argument("--query", default=QUERY, help="Public or synthetic title/excerpt; use the scan's query length.")
     args = parser.parse_args()
-    params = {"search": QUERY, "per_page": LIMIT}
+    query = clean_search_query(args.query)
+    if len(query) < 5:
+        parser.error("query must contain at least five characters after normalization")
+    if args.provider in ("doaj", "all") and not re.search(r"[^\W_]", query):
+        parser.error("DOAJ query must contain at least one word")
+    params = {"search": query, "per_page": LIMIT}
     if OPENALEX_API_KEY:
         params["api_key"] = OPENALEX_API_KEY
     baseline = measure("openalex", OPENALEX_URL, params, {}, baseline_records)
@@ -107,7 +143,7 @@ def main():
     failure = baseline is None
     for name in targets:
         provider = providers[name]
-        records = measure(name, *provider.request(QUERY, LIMIT), provider.records)
+        records = measure(name, *provider.request(query, LIMIT), provider.records)
         if records is not None:
             summarize(records, baseline)
         else:

@@ -946,9 +946,12 @@ def collect_sources(
             counts = provider_stats[provider.name]
             counts["queries"] += 1
             try:
-                additional_results[provider.name].extend(provider.search(
+                records = provider.search(
                     clean_search_query(query), limit=SOURCES_PER_PROVIDER, refresh=refresh_sources, deadline=deadline,
-                ))
+                )
+                additional_results[provider.name].extend(records)
+                if provider.name == "doaj":
+                    logger.info("provider=doaj query_index=%d candidates=%d", query_index, len(records))
             except AcademicSearchError as error:
                 counts["query_failures"] += 1
                 logger.warning("provider=%s query_failed exception=%s", provider.name, type(error).__name__)

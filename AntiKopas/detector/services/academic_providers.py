@@ -196,6 +196,21 @@ def normalize_core(item):
     )
 
 
+DOAJ_COMMON_WORDS = {
+    "dan", "dari", "dalam", "dengan", "ini", "itu", "oleh", "pada", "sebagai",
+    "terhadap", "untuk", "yang", "and", "for", "from", "the", "this", "with",
+}
+
+
+def doaj_keyword_query(query):
+    # Only Unicode letters and numbers can enter DOAJ's query-string syntax.
+    # Quote each token individually so keywords such as OR remain literal.
+    tokens = tuple(dict.fromkeys(re.findall(r"[^\W_]+", query.casefold())))
+    keywords = [token for token in tokens if len(token) >= 3 and token not in DOAJ_COMMON_WORDS]
+    terms = " OR ".join(f'"{token}"' for token in (keywords or tokens)[:12])
+    return f"title:({terms}) OR bibjson.abstract:({terms})" if terms else ""
+
+
 @dataclass(frozen=True)
 class Provider:
     name: str
@@ -206,16 +221,17 @@ class Provider:
 
     @property
     def identity(self):
-        return (self.name, self.url, self.interval, self.credential, 1)
+        return (self.name, self.url, self.interval, self.credential, 2 if self.name == "doaj" else 1)
 
     def request(self, query, limit):
         headers = {"User-Agent": "AntiKopas/1.0 (academic metadata search)"}
         if self.name == "openaire":
-            params = {"search": query, "type": "publication", "pageSize": limit}
+            params = {"search": query, "page_size": limit}
         elif self.name == "doaj":
-            # The path uses Lucene syntax. Quote user-provided query text as a literal.
-            escaped = query.replace("\\", "\\\\").replace('"', '\\"')
-            return self.url + "/" + quote(f'"{escaped}"', safe=""), {"pageSize": limit}, headers
+            expression = doaj_keyword_query(query)
+            if not expression:
+                raise ValueError("DOAJ search requires at least one word.")
+            return self.url + "/" + quote(expression, safe=""), {"pageSize": limit}, headers
         elif self.name == "crossref":
             params = {"query.bibliographic": query, "filter": "type:journal-article", "rows": limit}
             if self.credential:
@@ -240,6 +256,8 @@ class Provider:
         return records
 
     def search(self, query, *, limit, refresh, deadline):
+        if self.name == "doaj" and not doaj_keyword_query(query):
+            return []
         return cached_search(self.name, query, (self.identity, limit),
                              lambda: self._search(query, limit, deadline), refresh=refresh)
 
@@ -295,11 +313,11 @@ class Provider:
 class AcademicProviderManager:
     def __init__(self):
         self.providers = (
-            Provider("openaire", "https://api.openaire.eu/graph/v4/researchProducts", 2, normalize_openaire),
+            Provider("openaire", "https://api.openaire.eu/graph/v4/research-products", 2, normalize_openaire),
             Provider("doaj", "https://doaj.org/api/search/articles", 2, normalize_doaj),
             Provider("crossref", "https://api.crossref.org/works", 2, normalize_crossref,
                      os.getenv("CROSSREF_MAILTO", "").strip()),
-            Provider("core", "https://api.core.ac.uk/v3/search/works", 10, normalize_core,
+            Provider("core", "https://api.core.ac.uk/v3/search/works/", 10, normalize_core,
                      os.getenv("CORE_API_KEY", "").strip()),
         )
         self.active = tuple(
