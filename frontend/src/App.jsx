@@ -662,10 +662,9 @@ function App() {
     setAnalysisProgress(0)
     setMessage('Dokumen sedang dianalisis. Proses ini dapat membutuhkan waktu.')
     let completed = false
-    const refreshSources = event.currentTarget.elements.refresh_sources.checked
 
     try {
-      const data = await api.detect(form.title, form.file, refreshSources)
+      const data = await api.detect(form.title, form.file)
       completed = true
       setAnalysisProgress(100)
       setResult(data)
@@ -1036,9 +1035,6 @@ function App() {
                 </label>
               )}
             </div>
-            <label className="dashboard-reference-label">
-              <span><input type="checkbox" name="refresh_sources" disabled={analysisBusy} /> Cari ulang sumber akademik</span>
-            </label>
             <button className="dashboard-reference-submit" disabled={analysisBusy}>{analysisBusy ? 'Menganalisis...' : <>Mulai analisis <LineIcon type="search" /></>}</button>
             {(analysisBusy || analysisProgress > 0) && <AnalysisProgress active={analysisBusy} completed={analysisProgress === 100} />}
             {message && <p className="notice">{message}</p>}

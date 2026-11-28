@@ -104,11 +104,10 @@ export const api = {
 
   getReport: (url) => downloadReport(url),
 
-  detect: (title, file, refreshSources = false) => {
+  detect: (title, file) => {
     const body = new FormData()
     body.append('title', title)
     body.append('file', file)
-    if (refreshSources) body.append('refresh_sources', 'true')
 
     return request('/detect/', {
       method: 'POST',
