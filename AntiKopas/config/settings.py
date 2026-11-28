@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 
 from dotenv import load_dotenv
+from detector.services.snapshot_path import resolve_snapshot_path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -239,3 +240,48 @@ MAILERS = {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
 }
+
+# Production security is opt-in for a deployment with working HTTPS.
+def security_flag(name, default=False):
+    return os.getenv(name, "true" if default else "false").strip().lower() in {"true", "yes", "1", "on"}
+
+
+HTTPS_ENABLED = security_flag("DJANGO_HTTPS_ENABLED")
+SECURE_SSL_REDIRECT = security_flag("DJANGO_SSL_REDIRECT", HTTPS_ENABLED)
+SESSION_COOKIE_SECURE = HTTPS_ENABLED
+CSRF_COOKIE_SECURE = HTTPS_ENABLED
+SECURE_HSTS_SECONDS = cache_ttl_setting("DJANGO_HSTS_SECONDS", 0)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = security_flag("DJANGO_HSTS_INCLUDE_SUBDOMAINS")
+SECURE_HSTS_PRELOAD = security_flag("DJANGO_HSTS_PRELOAD")
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip() for origin in os.getenv("DJANGO_CSRF_TRUSTED_ORIGINS", "").split(",") if origin.strip()
+]
+# The trusted ASGI/WSGI server must supply the scheme. Never trust client headers here.
+SECURE_PROXY_SSL_HEADER = None
+
+if not DEBUG:
+    MAILERS = {
+        "default": {
+            "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+            "OPTIONS": {
+                "host": os.getenv("DJANGO_EMAIL_HOST", "localhost"),
+                "port": int(os.environ["DJANGO_EMAIL_PORT"]) if os.getenv("DJANGO_EMAIL_PORT") else None,
+                "username": os.getenv("DJANGO_EMAIL_USER", ""),
+                "password": os.getenv("DJANGO_EMAIL_PASSWORD", ""),
+                "use_tls": security_flag("DJANGO_EMAIL_USE_TLS", True),
+                "use_ssl": security_flag("DJANGO_EMAIL_USE_SSL"),
+                "timeout": 10,
+            },
+        },
+    }
+DEFAULT_FROM_EMAIL = os.getenv("DJANGO_DEFAULT_FROM_EMAIL", "webmaster@localhost")
+
+ACADEMIC_PUBLIC_ROOTS = (
+    BASE_DIR / "public", BASE_DIR / "static", BASE_DIR / "reports",
+    BASE_DIR.parent / "frontend" / "public", BASE_DIR.parent / "frontend" / "dist",
+    *(Path(root) for root in os.getenv("ACADEMIC_PUBLIC_ROOTS", "").split(os.pathsep) if root),
+)
+
+ACADEMIC_CANDIDATE_SNAPSHOT_PATH = resolve_snapshot_path(
+    ACADEMIC_CANDIDATE_SNAPSHOT_PATH, (STATIC_ROOT, MEDIA_ROOT, *ACADEMIC_PUBLIC_ROOTS), DATABASES,
+)

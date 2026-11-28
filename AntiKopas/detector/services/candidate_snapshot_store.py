@@ -6,9 +6,9 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
-from pathlib import Path
 
 from django.conf import settings
+from .snapshot_path import private_snapshot_path
 
 
 logger = logging.getLogger("detector.academic_search")
@@ -35,11 +35,15 @@ class CandidateSnapshot:
 
 
 def read_candidate_snapshot(key):
-    path = Path(settings.ACADEMIC_CANDIDATE_SNAPSHOT_PATH)
     try:
+        path = private_snapshot_path()
         if not path.is_file():
             return None
         with closing(sqlite3.connect(path, timeout=2)) as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'snapshots'"
+            ).fetchone():
+                return None
             row = connection.execute(
                 "SELECT created_at, payload FROM snapshots WHERE key = ?", (key,),
             ).fetchone()
@@ -85,8 +89,8 @@ def _prune(connection, *, incoming_bytes=0, incoming_entries=0):
 def write_candidate_snapshot(key, sources, stats):
     if stats.get("search_partial") is not False or not settings.ACADEMIC_CANDIDATE_SNAPSHOT_TTL_SECONDS:
         return
-    path = Path(settings.ACADEMIC_CANDIDATE_SNAPSHOT_PATH)
     try:
+        path = private_snapshot_path()
         payload = json.dumps((sources, stats), separators=(",", ":"), allow_nan=False).encode()
         if (not settings.ACADEMIC_CANDIDATE_SNAPSHOT_MAX_ENTRIES
                 or len(payload) > settings.ACADEMIC_CANDIDATE_SNAPSHOT_MAX_BYTES):
@@ -114,12 +118,15 @@ def write_candidate_snapshot(key, sources, stats):
 
 
 def cleanup_candidate_snapshots():
-    path = Path(settings.ACADEMIC_CANDIDATE_SNAPSHOT_PATH)
     try:
+        path = private_snapshot_path()
         if not path.is_file():
             return
         with closing(sqlite3.connect(path, timeout=2)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            _prune(connection)
-    except (OSError, sqlite3.Error) as error:
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'snapshots'"
+            ).fetchone():
+                _prune(connection)
+    except (OSError, sqlite3.Error, ValueError) as error:
         logger.warning("candidate_snapshot_cleanup_failed exception=%s", type(error).__name__)

@@ -1,3 +1,6 @@
+import logging
+from traceback import extract_tb
+from urllib.parse import urlsplit
 
 import os
 import hashlib
@@ -37,6 +40,33 @@ MAX_DOCUMENT_SIZE = 25 * 1024 * 1024
 # ==========================================
 # 1. HEALTH CHECK
 # ==========================================
+
+
+logger = logging.getLogger(__name__)
+
+
+def public_source(source):
+    result = {key: source[key] for key in ("title", "authors", "year", "doi", "url",
+              "similarity_percentage", "matched_chunks") if key in source}
+    try:
+        url = urlsplit(result.get("url") or "")
+        if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
+            result["url"] = None
+    except ValueError:
+        result["url"] = None
+    return result
+
+
+def public_chunks(chunks):
+    return [{
+        "chunk_index": chunk.get("chunk_index"),
+        "chunk_text": chunk.get("chunk_text"),
+        "matches": [{
+            **public_source(match), "matched": bool(match.get("matched")),
+            "source_excerpt": match.get("source_excerpt"),
+        } for match in chunk.get("matches", [])],
+    } for chunk in chunks]
+
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
@@ -216,16 +246,13 @@ def analysis_detail(request, analysis_id):
             "matches": [
                 {
                     "matched": result.matched,
-                    "embedding_score": result.embedding_score,
-                    "cross_encoder_score": result.cross_encoder_score,
-                    "validation_reason": result.validation_reason,
                     "source_excerpt": result.source_excerpt,
-                    "source": {
+                    "source": public_source({
                         "title": result.source.title,
                         "year": result.source.year,
                         "doi": result.source.doi,
                         "url": result.source.url,
-                    },
+                    }),
                 }
                 for result in results
             ],
@@ -256,7 +283,7 @@ def analysis_detail(request, analysis_id):
         },
         "chunks": chunks,
         "report_url": report_url,
-    })
+    }, headers={"Cache-Control": "private, no-store"})
 
 
 @api_view(["GET"])
@@ -428,10 +455,18 @@ def detect_similarity(request):
                 type(progress_error).__name__,
             )
 
-    def mark_analysis_failed(error):
+    def mark_analysis_failed(message, error=None):
         """Catat kegagalan tanpa mengubah progress menjadi 100%."""
         analysis_job.status = AnalysisJob.Status.FAILED
-        analysis_job.error_message = str(error)
+        analysis_job.error_message = message
+        if error is not None:
+            frames = extract_tb(error.__traceback__)
+            # No exception message, request payload, source line, or full path is logged.
+            logger.error(
+                "analysis_failed job=%s type=%s frames=%s",
+                analysis_job.pk, type(error).__name__,
+                [(Path(frame.filename).name, frame.name, frame.lineno) for frame in frames],
+            )
         analysis_job.completed_at = timezone.now()
         analysis_job.progress_stage = "Pemeriksaan gagal"
         analysis_job.save(update_fields=[
@@ -448,21 +483,10 @@ def detect_similarity(request):
     try:
         text = extract_text(uploaded_file)
 
-    except ValueError as e:
-        mark_analysis_failed(e)
-        return Response({
-            "status": "error",
-            "message": str(e)
-        }, status=400)
-
-    except Exception as e:
-        mark_analysis_failed(e)
-        return Response({
-            "status": "error",
-            "message": (
-                f"Gagal membaca file: {str(e)}"
-            )
-        }, status=400)
+    except Exception as error:
+        message = "Dokumen tidak dapat dibaca. Periksa kembali file yang diunggah."
+        mark_analysis_failed(message, error)
+        return Response({"status": "error", "message": message}, status=400)
 
     if not text or not str(text).strip():
         mark_analysis_failed("Isi dokumen tidak dapat dibaca")
@@ -493,15 +517,10 @@ def detect_similarity(request):
             refresh_sources=refresh_sources,
         )
 
-    except Exception as e:
-        mark_analysis_failed(e)
-        return Response({
-            "status": "error",
-            "message": (
-                "Gagal melakukan analisis AI: "
-                f"{str(e)}"
-            )
-        }, status=500)
+    except Exception as error:
+        message = "Pemeriksaan tidak dapat diselesaikan. Silakan coba lagi."
+        mark_analysis_failed(message, error)
+        return Response({"status": "error", "message": message}, status=500)
 
     # --------------------------------------
     # F. AMBIL HASIL ANALISIS
@@ -759,15 +778,10 @@ def detect_similarity(request):
             "chunk"
         )
 
-    except Exception as e:
-        mark_analysis_failed(e)
-        return Response({
-            "status": "error",
-            "message": (
-                "Gagal membuat report PDF: "
-                f"{str(e)}"
-            )
-        }, status=500)
+    except Exception as error:
+        message = "Laporan PDF tidak dapat dibuat. Silakan coba lagi."
+        mark_analysis_failed(message, error)
+        return Response({"status": "error", "message": message}, status=500)
 
     try:
         with open(report_path, "rb") as report_file:
@@ -775,12 +789,10 @@ def detect_similarity(request):
                 analysis=analysis_job,
                 defaults={"file": File(report_file, name=report_filename)},
             )
-    except Exception as e:
-        mark_analysis_failed(e)
-        return Response({
-            "status": "error",
-            "message": f"Gagal menyimpan laporan PDF: {str(e)}",
-        }, status=500)
+    except Exception as error:
+        message = "Laporan PDF tidak dapat disimpan. Silakan coba lagi."
+        mark_analysis_failed(message, error)
+        return Response({"status": "error", "message": message}, status=500)
 
     # Analisis dinyatakan selesai setelah laporan PDF tersimpan.
     # Waktu ini akan menjadi acuan masa simpan dokumen 2 jam.
@@ -828,19 +840,21 @@ def detect_similarity(request):
 
         "matched_chunks": matched_chunks,
 
-        "matched_sources": matched_sources,
+        "matched_sources": [public_source(source) for source in matched_sources],
 
-        "source_similarities": source_similarities,
+        "source_similarities": [public_source(source) for source in source_similarities],
         "raw_similarity_index": analysis.get("raw_similarity_index", similarity_index),
         "citation_stats": analysis.get("citation_stats", {}),
-        "provider_stats": provider_stats,
-        "source_search": analysis.get("source_search", {}),
+        "source_search": {
+            "partial": bool(analysis.get("source_search", {}).get("partial")),
+            "stored_sources": bool(analysis.get("source_search", {}).get("stored_sources")),
+        },
 
         "diagnostic_code": analysis.get("diagnostic_code", ""),
 
         "diagnostic_message": analysis.get("diagnostic_message", ""),
 
-        "chunks": document_results,
+        "chunks": public_chunks(document_results),
 
         "report_filename": report_filename,
 
@@ -848,7 +862,7 @@ def detect_similarity(request):
 
         "report_url": report_url
 
-    })
+    }, headers={"Cache-Control": "private, no-store"})
 
 
 # ==========================================

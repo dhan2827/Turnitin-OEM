@@ -2,6 +2,7 @@ from io import BytesIO
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
@@ -56,6 +57,21 @@ class BackendApiTests(TestCase):
         buffer.name = "uji.docx"
         text = extract_text(buffer)
         self.assertIn("Teks dokumen Word", text)
+
+    def test_upload_error_does_not_disclose_sensitive_exception(self):
+        self.authenticate()
+        buffer = BytesIO()
+        WordDocument().save(buffer)
+        upload = SimpleUploadedFile("broken.docx", buffer.getvalue())
+        sentinel = "private-path-and-token-fixture"
+        with patch("detector.services.document_parser.extract_text", side_effect=ValueError(sentinel)), (
+            self.assertLogs("detector.views", level="ERROR")
+        ) as logs:
+            response = self.client.post("/api/detect/", {"title": "Uji", "file": upload})
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn(sentinel, response.content.decode())
+        self.assertNotIn(sentinel, "\n".join(logs.output))
+        self.assertNotIn(sentinel, AnalysisJob.objects.get().error_message)
 
     def test_frontend_origin_is_allowed(self):
         response = self.client.get(

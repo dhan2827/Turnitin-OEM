@@ -317,7 +317,7 @@ def analyze_antikopas(
     search_metadata = getattr(document_results, "search_metadata", {})
     if search_metadata.get("partial"):
         diagnostic_parts.append(
-            "Pencarian sumber akademik parsial karena sebagian permintaan ke penyedia gagal."
+            "Pencarian sumber akademik belum lengkap."
         )
 
     if excluded_segments or excluded_matches:

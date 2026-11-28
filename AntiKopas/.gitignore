@@ -54,3 +54,9 @@ Thumbs.db
 # File ZIP revisi AntiKopas
 /antikopas-admin-ui-*.zip
 /AntiKopas_Admin_UI_*.zip
+
+# SQLite runtime files (including snapshots configured with a custom directory).
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
