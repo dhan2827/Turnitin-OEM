@@ -219,7 +219,7 @@ def score_all(folder, info, base, calibration, holdout, device):
 
 
 def evaluate(args):
-    release, records = training_release(args.dataset)
+    release, records = training_release(args.dataset, mvp=args.mvp)
     calibration, holdout = records["calibration"], records["holdout"]
     entries = [(args.v1, True, None)] if args.v1 else []
     entries.extend((folder, False, args.indobert_base) for folder in (args.candidate or ()))
@@ -248,7 +248,19 @@ def evaluate(args):
         package["offline_candidate_pass"] = passing(package)
         reports.append(package)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    write_json(args.out, {"models": reports})
+    comparison = None
+    if args.mvp:
+        v1 = next((row for row in reports if row["mode"] == "legacy-v1"), None)
+        new = next((row for row in reports if row["mode"] == "minilm"), None)
+        if v1 and new:
+            old, new_metrics = v1["holdout"], new["holdout"]
+            keys = ("precision", "recall", "f1", "roc_auc", "hard_negative_fpr", "paraphrase_recall")
+            comparison = {key: new_metrics[key] - old[key] if None not in (new_metrics[key], old[key]) else None
+                          for key in keys}
+    output = {"models": reports}
+    if args.mvp:
+        output["mvp_comparison_delta_vs_recalibrated_v1"] = comparison
+    write_json(args.out, output)
     print(json.dumps({"models": [entry["mode"] for entry in reports], "report": str(args.out)}))
 
 
@@ -286,6 +298,7 @@ def main():
     for command in (run, check):
         command.add_argument("--dataset", type=Path, required=True)
         command.add_argument("--indobert-base", type=Path)
+    run.add_argument("--mvp", action="store_true")
     run.add_argument("--v1", type=Path)
     run.add_argument("--candidate", type=Path, action="append")
     run.add_argument("--device", choices=("cpu", "cuda"), default="cpu")

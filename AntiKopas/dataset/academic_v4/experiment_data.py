@@ -101,7 +101,13 @@ def load_release(folder):
     return manifest, records
 
 
-def training_release(folder):
+def training_release(folder, *, mvp=False):
+    if mvp:
+        from mvp_data import assemble
+        manifest, records = assemble(folder)
+        if read_json(folder / "mvp-release.json") != manifest:
+            raise ValueError("MVP inputs changed since validation")
+        return manifest, records
     manifest, records = load_release(folder)
     if manifest["phase"] != "expanded":
         raise ValueError("Only a validated expanded dataset may be used for training or model evaluation")
