@@ -1,0 +1,5 @@
+# Install torch from the official CUDA wheel index using Setup-Training.ps1.
+transformers==4.57.6
+accelerate==1.10.1
+peft==0.17.1
+pypdf==6.20.1
