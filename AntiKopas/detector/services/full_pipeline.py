@@ -56,7 +56,7 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 CROSS_ENCODER_MODEL = (
     BASE_DIR
     / "models"
-    / "antikopas-cross-encoder"
+    / "antikopas-cross-encoder-academic-v3"
 )
 
 # Bump when query generation, candidate normalization or deduplication changes.
@@ -77,7 +77,7 @@ CROSS_MAX_LENGTH = 512
 BATCH_SIZE = 16
 
 MIN_EMBEDDING_SCORE = 0.65
-CROSS_THRESHOLD = 2.1285
+CROSS_THRESHOLD = 2.3541
 
 MIN_SOURCE_MATCHED_CHUNKS = 2
 MIN_SOURCE_COVERAGE = 0.05
