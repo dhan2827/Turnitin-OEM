@@ -1,0 +1,9 @@
+{
+  "phase": "pilot",
+  "reviewer": "",
+  "human_labels_reviewed": false,
+  "provenance_reviewed": false,
+  "split_groups_reviewed": false,
+  "holdout_independent": false,
+  "pilot_annotation_approved": false
+}

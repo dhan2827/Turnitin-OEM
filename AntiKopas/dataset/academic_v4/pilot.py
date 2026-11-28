@@ -291,6 +291,8 @@ def main():
         command.add_argument("--sources", type=Path, required=True)
         command.add_argument("--pairs", type=Path, required=True)
         command.add_argument("--draft", action="store_true", help="Accept a partial pilot; enforce quotas at completion.")
+        if name == "blind":
+            command.add_argument("--resume", action="store_true")
         if name == "validate":
             command.add_argument("--splits", type=Path)
             command.add_argument("--against", type=Path, action="append", default=[])
@@ -317,8 +319,14 @@ def main():
         elif not pairs:
             raise ValueError("No completed pairs available")
         elif args.command == "blind":
-            write_csv(args.out, ANNOTATION, [{field: pairs[key][field] for field in BLIND} for key in sorted(pairs)])
-            report = {"blind_pairs": len(pairs)}
+            rows = [{field: pairs[key][field] for field in BLIND} for key in sorted(pairs)]
+            reused = args.resume and args.out.exists()
+            if reused:
+                if read_csv(args.out, BLIND) != rows:
+                    raise ValueError("Blind worksheet differs from the current candidate pairs")
+            else:
+                write_csv(args.out, ANNOTATION, rows)
+            report = {"blind_pairs": len(pairs), "cache_hit": reused}
         elif args.command == "groups":
             write_csv(args.out, GROUPS, [{"pair_id": key, "group_id": group} for key, group in sorted(groups.items())])
             report = {"groups": len(set(groups.values())), "near_duplicate_pair_ids": near}

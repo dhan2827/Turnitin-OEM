@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 from collections import Counter, deque
 from pathlib import Path
 
@@ -56,26 +57,56 @@ def extract(args):
     sources = load_sources(args.sources)
     if not sources:
         raise ValueError("No manually verified source records")
+    prior = {}
     if args.out.exists():
-        raise ValueError("Extraction output already exists. Choose a new directory.")
+        if not getattr(args, "resume", False):
+            raise ValueError("Extraction output already exists. Choose a new directory or use --resume.")
+        prior = indexed(read_csv(args.out / "extraction.csv", EXTRACTION), "source_id")
+        if not prior.keys() <= sources.keys():
+            raise ValueError("Existing extraction includes sources absent from the manifest")
     prepared = {}
     for key, source in sources.items():
         file = local_artifact(args.artifacts, key)
         data = capped_read(file)
         if hashlib.sha256(data).hexdigest() != source["content_sha256"]:
             raise ValueError(f"{key}: file hash differs from the license-verified manifest")
-        text = read_text(file, data).strip().encode("utf-8")
+        if key in prior:
+            extracted_text(args.out, key, source, prior)
+            text = capped_read(args.out / f"{key}.txt")
+        else:
+            text = read_text(file, data).strip().encode("utf-8")
         if not text:
             raise ValueError(f"{key}: no text layer or text content")
         prepared[key] = text
-    args.out.mkdir(parents=True)
-    manifest = []
+    args.out.mkdir(parents=True, exist_ok=True)
+    manifest, quality, seen = [], [], {}
     for key, text in prepared.items():
-        (args.out / f"{key}.txt").write_bytes(text)
+        target = args.out / f"{key}.txt"
+        if key not in prior:
+            with target.open("xb") as file:
+                file.write(text)
         manifest.append({"source_id": key, "content_sha256": sources[key]["content_sha256"],
                          "text_sha256": hashlib.sha256(text).hexdigest()})
-    write_csv(args.out / "extraction.csv", EXTRACTION, manifest)
-    return {"extracted": len(prepared)}
+        plain = normalized(text.decode("utf-8"))
+        words = re.findall(r"[^\W\d_]+", plain)
+        markers = sum(word in {"yang", "dan", "dengan", "untuk", "pada", "dalam", "oleh", "dari"} for word in words)
+        duplicate_of = seen.get(plain, "")
+        seen.setdefault(plain, key)
+        issues = "|".join(flag for flag, present in (
+            ("short_text", len(words) < 100), ("manual_language_check", markers < 5),
+            ("replacement_characters", "�" in plain), ("duplicate_text", bool(duplicate_of)),
+        ) if present)
+        quality.append({"source_id": key, "words": len(words), "id_markers": markers,
+                        "duplicate_of": duplicate_of, "review_flags": issues})
+    for filename, fields, rows in (
+        ("extraction.csv", EXTRACTION, manifest),
+        ("quality.csv", list(quality[0]), quality),
+    ):
+        temporary = args.out / (filename + ".new")
+        write_csv(temporary, fields, rows)
+        temporary.replace(args.out / filename)
+    return {"extracted": len(prepared), "cache_hits": len(prior),
+            "quality_reviews": sum(bool(row["review_flags"]) for row in quality)}
 
 
 def extracted_text(directory, key, source, manifest):
@@ -93,17 +124,27 @@ def extracted_text(directory, key, source, manifest):
 
 def prepare(args):
     sources = load_sources(args.sources)
-    slots = indexed(read_csv(args.slots, PAIR_FIELDS), "pair_id")
     proposals = indexed(read_csv(args.proposals, PROPOSALS), "proposal_id")
     manifest = indexed(read_csv(args.extracted / "extraction.csv", EXTRACTION), "source_id")
     if not proposals:
         raise ValueError("No curated proposals to assign")
     if args.out.exists() or args.provenance.exists() or args.out.resolve() == args.provenance.resolve():
         raise ValueError("Use distinct new paths for pairs and proposal provenance")
-    if Counter(row["sampling_category"] for row in slots.values()) != QUOTAS:
-        raise ValueError("Slot template does not match the 180-pair quota")
-    if any(row["text_a"] or row["text_b"] for row in slots.values()):
-        raise ValueError("Use the blank slot template to avoid replacing curated pairs")
+    pilot_release = getattr(args, "pilot_release", None)
+    if pilot_release:
+        from experiment_data import load_release, read_json
+        sealed, _ = load_release(pilot_release)
+        if (sealed["phase"] != "pilot" or read_json(pilot_release / "release.json") != sealed
+                or read_json(pilot_release / "approval.json").get("pilot_annotation_approved") is not True):
+            raise ValueError("Expansion needs a sealed pilot with human approval of annotation quality")
+        slots = {f"E{index:05d}": {"pair_id": f"E{index:05d}", "sampling_category": row["sampling_category"]}
+                 for index, row in enumerate(proposals.values(), 1)}
+    else:
+        slots = indexed(read_csv(args.slots, PAIR_FIELDS), "pair_id")
+        if Counter(row["sampling_category"] for row in slots.values()) != QUOTAS:
+            raise ValueError("Slot template does not match the 180-pair quota")
+        if any(row["text_a"] or row["text_b"] for row in slots.values()):
+            raise ValueError("Use the blank slot template to avoid replacing curated pairs")
     available = {category: deque(key for key, row in slots.items() if row["sampling_category"] == category)
                  for category in QUOTAS}
     fingerprints, text_cache = set(), {}
@@ -155,7 +196,9 @@ def main():
         command.add_argument("--sources", type=Path, required=True)
         command.add_argument("--out", type=Path, required=True)
     extract_cmd.add_argument("--artifacts", type=Path, required=True)
+    extract_cmd.add_argument("--resume", action="store_true")
     prepare_cmd.add_argument("--proposals", type=Path, required=True)
+    prepare_cmd.add_argument("--pilot-release", type=Path, help="Allow expansion after sealed human-reviewed pilot.")
     prepare_cmd.add_argument("--slots", type=Path, default=Path(__file__).with_name("templates") / "pairs.csv")
     prepare_cmd.add_argument("--extracted", type=Path, required=True)
     prepare_cmd.add_argument("--provenance", type=Path, required=True)
